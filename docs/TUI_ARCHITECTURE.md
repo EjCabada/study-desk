@@ -1,19 +1,19 @@
-# Course Hub & Vault AI — TUI Architecture Map
+# Study Desk & Vault AI — TUI Architecture Map
 
-> **Read this before editing `bin/.local/bin/course`, `bin/.local/bin/vault-ai`, or
-> `bin/.local/share/study-tui/study_ui.py`.** It is the 200-line substitute for reading
+> **Read this before editing `bin/course`, `bin/vault-ai`, or
+> `share/study-tui/study_ui.py`.** It is the 200-line substitute for reading
 > ~8,000 lines of code. Everything below is a contract enforced by
 > `tests/run-tests.sh` (the "TUI invariants" block) and `tests/tui_probe.py`.
-> Deep history: `git log -n 10 --stat -- bin/.local/bin/course`.
+> Deep history: `git log -n 10 --stat -- bin/course`.
 
 ## 1. Files & import graph
 
 ```
-bin/.local/share/study-tui/study_ui.py   shared kit (no app state)
+share/study-tui/study_ui.py   shared kit (no app state)
         ▲                  ▲
         │ import           │ import
-bin/.local/bin/course       bin/.local/bin/vault-ai
-   (Course Hub, Tier 1/2/3)    (persistent RAG chat)
+bin/course       bin/vault-ai
+   (Study Desk, Tier 1/2/3)    (persistent RAG chat)
         │                       │
         ├── CourseStore          ├── ChatStore (chats.db, SQLite WAL)
         │   (vault + todos.db)   ├── vault_ask_lib (retrieval + inference)
@@ -21,11 +21,12 @@ bin/.local/bin/course       bin/.local/bin/vault-ai
         └── canvas-sync / lecturedl / vault-ai / vault-ask
 ```
 
-`study_ui` is loaded by `vault-ai._load_study_ui()` from `~/.local/share/study-tui/`
-(or the repo copy) and reused from `sys.modules["study_ui"]` — tests rely on that to
-inject `DEFAULT_UI_PREFS_PATH` / `LEGACY_UI_PREFS_PATH`. Runtime tool discovery
-tries `~/.local/bin` first, then the script's own directory/repo sibling, so
-`bin/.local/` can be lifted into a standalone repository without path edits.
+`study_ui` is loaded by `course._load_study_ui()` / `vault-ai._load_study_ui()` from
+`<repo>/share/study-tui/` (or the vendored `study_desk/_vendor/share/study-tui/`
+copy in an installed wheel) and reused from `sys.modules["study_ui"]` — tests rely
+on that to inject `DEFAULT_UI_PREFS_PATH` / `LEGACY_UI_PREFS_PATH`. Runtime tool
+discovery prefers the script's own repo sibling, then `~/.local/bin`; there is no
+fallback to the retired `~/.local/share/study-tui` stow path.
 
 ## 2. Style system (roles × surfaces)
 
@@ -119,7 +120,7 @@ ui.sheet_footer(stdscr, y0, box_h, footer, right=pos)
 
 Geometry contract: body rows are `y0+1 … y0+box_h-3`, footer at `y0+box_h-2`.
 
-## 5. Course Hub (`bin/.local/bin/course`)
+## 5. Study Desk (`bin/course`)
 
 **Role:** navigator + dispatcher (preview off by default; no in-app reading loop).
 
@@ -246,7 +247,7 @@ The preview strips YAML frontmatter and shows a few lines of context around grep
   `_show_readonly` opens Obsidian instead, and `!` force-edits once. Imported
   syllabi and lecturedl transcripts are `chmod 444` at write time.
 
-## 6. Vault AI (`bin/.local/bin/vault-ai`)
+## 6. Vault AI (`bin/vault-ai`)
 
 **State:** `pane` (`0` history, `1` conversation, `2` context), `show_left`,
 `show_right`, `active_session_id`, `composer_text/composer_cursor/composing`,

@@ -262,7 +262,7 @@ ${C_BOLD}OPTIONS:${C_RESET}
   -h, --help                  Show this help message and exit
 
 ${C_BOLD}DEFAULT PATHS:${C_RESET}
-  Course Hub Root : $VAULT_CLASSES_DIR/<Course>/{Files,Notes}/
+  Study Desk Root : $VAULT_CLASSES_DIR/<Course>/{Files,Notes}/
   Whisper Model   : $WHISPER_MODEL
   Fetch Model     : $WHISPER_MODEL_CURL_HINT
 
@@ -270,7 +270,7 @@ ${C_BOLD}EXAMPLES:${C_RESET}
   # 1. Interactive wizard
   lecturedl
 
-  # 2. Download a Canvas .m3u8 lecture into a Course Hub class
+  # 2. Download a Canvas .m3u8 lecture into a Study Desk class
   lecturedl dl 'https://example.edu/hls/master.m3u8?token=abc' "Lecture-04-Trees" --course CSE310
 
   # 3. Save video to Files/ and transcript (.txt/.srt) directly to Notes/
@@ -453,7 +453,7 @@ prompt_course_transcript_dir() {
   echo "" >&2
   echo "${C_BOLD}Where should transcripts (.txt / .srt) be saved?${C_RESET}" >&2
   echo "  [1] Files/ alongside video ($VAULT_CLASSES_DIR/$cname/Files)" >&2
-  echo "  [2] Notes/ in Course Hub   ($VAULT_CLASSES_DIR/$cname/Notes)" >&2
+  echo "  [2] Notes/ in Study Desk   ($VAULT_CLASSES_DIR/$cname/Notes)" >&2
   printf "Choose [1/2] (default 1): " >&2
   local ans
   IFS= read -r ans
@@ -1314,12 +1314,15 @@ fi
 
 if [[ "$AUTO_SUMMARIZE" == "1" && -n "$TXT_OUT" && -s "$TXT_OUT" && -n "$SELECTED_COURSE" ]]; then
   VAULT_ASK_BIN=""
-  if [[ -x "$HOME/.local/bin/vault-ask" ]]; then
+  SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [[ -x "$SELF_DIR/vault-ask" ]]; then
+    VAULT_ASK_BIN="$SELF_DIR/vault-ask"
+  elif [[ -x "$HOME/.local/bin/vault-ask" ]]; then
     VAULT_ASK_BIN="$HOME/.local/bin/vault-ask"
-  elif [[ -x "$HOME/dotfiles/bin/.local/bin/vault-ask" ]]; then
-    VAULT_ASK_BIN="$HOME/dotfiles/bin/.local/bin/vault-ask"
   fi
-  if [[ -n "$VAULT_ASK_BIN" ]] && command -v ollama >/dev/null 2>&1; then
+  # vault-ask owns backend selection (MLX on Apple Silicon, Ollama fallback);
+  # do not gate auto-summary on Ollama being installed.
+  if [[ -n "$VAULT_ASK_BIN" ]]; then
     echo "${C_CYAN}==> Generating cached summary via vault-ask...${C_RESET}"
     if "$VAULT_ASK_BIN" --course "$SELECTED_COURSE" --summarize-file "$TXT_OUT" >/dev/null; then
       sum_cand="$VAULT_CLASSES_DIR/$SELECTED_COURSE/Notes/$BASE_NAME-summary.md"

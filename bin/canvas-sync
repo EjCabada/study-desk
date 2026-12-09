@@ -47,7 +47,6 @@ MDLS_BIN = "/usr/bin/mdls"
 TEXTUTIL_BIN = "/usr/bin/textutil"
 TODO_CANDIDATES = (
     os.path.expanduser("~/.local/bin/todo"),
-    os.path.expanduser("~/dotfiles/bin/.local/bin/todo"),
 )
 PAST_CUTOFF_DAYS = 14
 NOTES_MARKER_RE = re.compile(r"(?m)^## My Notes\s*$")
@@ -1083,7 +1082,7 @@ def import_syllabus(
         shutil.copy2(src_path, dst_file)
     atomic_write_if_changed(syl_path, content)
     try:
-        os.chmod(syl_path, 0o444)  # finalized syllabus: read-only in the Course Hub
+        os.chmod(syl_path, 0o444)  # finalized syllabus: read-only in the Study Desk
     except OSError:
         pass
     _patch_index_with_syllabus(course, course_dir)

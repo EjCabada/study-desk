@@ -53,7 +53,8 @@ DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
 DEFAULT_MLX_PORT = 11435
 DEFAULT_MLX_CACHE_BYTES = 536870912
 DEFAULT_IDLE_TIMEOUT = 180
-DEFAULT_MLX_VENV_BIN = os.path.expanduser("~/.local/share/study-tui-venv/bin/mlx_lm.server")
+DEFAULT_MLX_VENV_BIN = os.path.expanduser("~/.local/share/study-desk/venv/bin/mlx_lm.server")
+LEGACY_MLX_VENV_BIN = os.path.expanduser("~/.local/share/study-tui-venv/bin/mlx_lm.server")
 WARM_STATE_PATH = os.path.join(tempfile.gettempdir(), f"vault-ask-warm.{os.getuid()}.json")
 MLX_LOG_PATH = os.path.join(tempfile.gettempdir(), f"vault-ask-mlx.{os.getuid()}.log")
 MAX_FOCUS_WORDS = 12000
@@ -178,15 +179,16 @@ def load_env_config(config_path: str) -> Dict[str, str]:
 
 
 def resolve_mlx_server_bin() -> Optional[str]:
-    """Locate mlx_lm.server preferring isolated study-tui venv over PATH."""
+    """Locate mlx_lm.server, preferring the isolated study-desk venv over PATH."""
     override = os.environ.get("VAULT_ASK_MLX_SERVER_BIN", "").strip()
     if override:
         exp = os.path.expanduser(override)
         if os.path.isfile(exp) and os.access(exp, os.X_OK):
             return exp
-    venv_bin = os.path.expanduser(DEFAULT_MLX_VENV_BIN)
-    if os.path.isfile(venv_bin) and os.access(venv_bin, os.X_OK):
-        return venv_bin
+    for venv_candidate in (DEFAULT_MLX_VENV_BIN, LEGACY_MLX_VENV_BIN):
+        venv_bin = os.path.expanduser(venv_candidate)
+        if os.path.isfile(venv_bin) and os.access(venv_bin, os.X_OK):
+            return venv_bin
     env = _gui_env()
     found = shutil.which("mlx_lm.server", path=env.get("PATH", ""))
     if found:

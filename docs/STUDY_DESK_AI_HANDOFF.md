@@ -18,7 +18,7 @@
 
 There are **two separate programs**, not one app with two modes:
 
-1. **`course` (Course Hub)**: a navigator/dispatcher. It indexes `~/vault/Classes/<Course>/` and `todos.db` and renders a 3-pane browser (courses → items → Markdown preview). It rarely does AI work itself; it *launches* the other tools (`vault-ask`, `vault-ai`, `lecturedl`, `canvas-sync`, `todo`) inline or in a new Ghostty window.
+1. **`course` (Study Desk)**: a navigator/dispatcher. It indexes `~/vault/Classes/<Course>/` and `todos.db` and renders a 3-pane browser (courses → items → Markdown preview). It rarely does AI work itself; it *launches* the other tools (`vault-ask`, `vault-ai`, `lecturedl`, `canvas-sync`, `todo`) inline or in a new Ghostty window.
 2. **`vault-ai` (Vault AI)**: a persistent, three-pane RAG chat workspace (Chats | Conversation | Inspector) backed by `chats.db`, with a streaming background worker. It is the long-lived chat UI; `vault-ask` is its engine.
 
 Both import a shared UI kit, `study_ui.py`, and both import `vault-ask` **as a Python module** (`vault_ask_lib`) for retrieval, prompt building, and model sessions. `vault-ask` is itself a standalone CLI (single-shot Q&A, REPL, quiz, summaries).
@@ -29,8 +29,8 @@ Both import a shared UI kit, `study_ui.py`, and both import `vault-ask` **as a P
                          └───────────┬───────────────┘
              ┌───────────────────────┼──────────────────────────┐
              ▼                       ▼                          ▼
-      bin/.local/bin/course    bin/.local/bin/vault-ai     bin/.local/bin/vault-ask
-      (Course Hub TUI)         (persistent AI TUI)         (RAG CLI + importable lib)
+      bin/course    bin/vault-ai     bin/vault-ask
+      (Study Desk TUI)         (persistent AI TUI)         (RAG CLI + importable lib)
              │   │                   │    │                     │
              │   └──────── imports ──┴────┴──── vault_ask_lib ──┘
              │                              │
@@ -51,40 +51,40 @@ Both import a shared UI kit, `study_ui.py`, and both import `vault-ask` **as a P
 
 ## 2. File & import graph (on disk)
 
-All paths are repo-relative under `~/dotfiles` (GNU Stow: `~/dotfiles/<pkg>` → `~/`).
+All paths are repo-relative under `~/Developer/study-desk`; the dotfiles layer only supplies the optional `scripts/open-doc.sh` window opener and the SketchyBar/AeroSpace/Reminders bridges.
 
 | File | Lines | Role |
 | :--- | ---: | :--- |
-| `bin/.local/bin/course` | ~3,788 | Course Hub TUI + `CourseStore` (vault+todos.db indexer) |
-| `bin/.local/bin/vault-ai` | ~2,302 | Vault AI TUI + `ChatStore` (`chats.db`) |
-| `bin/.local/bin/vault-ask` | ~3,954 | RAG engine: `VaultIndex`, retrieval, prompts, `MLXSession`/`OllamaSession`, quiz, cached summaries, CLI |
-| `bin/.local/bin/canvas-sync` | ~1,553 | Canvas `.ics` (+ optional REST API) → Markdown + `todos.db` |
-| `bin/.local/bin/lecturedl` | ~1,348 | bash: ffmpeg download/compress + whisper.cpp transcription → `Files/`, `Notes/` |
-| `bin/.local/bin/todo` | ~1,667 | To-do TUI/CLI; owns the `tasks`/`canvas_links` schema and Apple Reminders sync |
-| `bin/.local/share/study-tui/study_ui.py` | ~1,692 | Shared UI kit (themes, sheets, key handling, prefs, doc opening, note helpers) |
+| `bin/course` | ~3,788 | Study Desk TUI + `CourseStore` (vault+todos.db indexer) |
+| `bin/vault-ai` | ~2,302 | Vault AI TUI + `ChatStore` (`chats.db`) |
+| `bin/vault-ask` | ~3,954 | RAG engine: `VaultIndex`, retrieval, prompts, `MLXSession`/`OllamaSession`, quiz, cached summaries, CLI |
+| `bin/canvas-sync` | ~1,553 | Canvas `.ics` (+ optional REST API) → Markdown + `todos.db` |
+| `bin/lecturedl` | ~1,348 | bash: ffmpeg download/compress + whisper.cpp transcription → `Files/`, `Notes/` |
+| `~/.local/bin/todo` | ~1,667 | To-do TUI/CLI; owns the `tasks`/`canvas_links` schema and Apple Reminders sync |
+| `share/study-tui/study_ui.py` | ~1,692 | Shared UI kit (themes, sheets, key handling, prefs, doc opening, note helpers) |
 | `scripts/open-doc.sh` | 191 | The **only** way either TUI creates document windows |
 | `scripts/quick-tmux.sh`, `scripts/vicinae/float-tui.sh` | — | Tier-1 tmux / Tier-2 floating launchers that start both TUIs |
 | `tests/run-tests.sh`, `tests/tui_probe.py` | — | 110 checks incl. TUI invariants; the probe stubs curses for headless assertions |
-| `install.sh` (`study-tools` stage) | — | Downloads Whisper model, sets up the MLX venv, mentions Canvas/AI setup |
+| `install.sh` | — | Downloads Whisper model, sets up the MLX venv, mentions Canvas/AI setup |
 
 ### How the module loading actually works
 
 There are **no packages or `pip install`** for the apps themselves. Discovery is by absolute path and `importlib`:
 
 ```python
-# bin/.local/share/study-tui/study_ui.py — both TUIs call this at import time
+# share/study-tui/study_ui.py — both TUIs call this at import time
 def _load_study_ui():
     if "study_ui" in sys.modules:
         return sys.modules["study_ui"]          # reuse (tests inject this)
-    candidates = (
-        Path(__file__).resolve().parent.parent / "share" / "study-tui" / "study_ui.py",  # sibling of bin/
-        Path("~/.local/share/study-tui/study_ui.py").expanduser(),                       # stow target
-        Path("~/dotfiles/bin/.local/share/study-tui/study_ui.py").expanduser(),          # repo copy
-    )
+    candidates = []
+    if os.environ.get("STUDY_DESK_UI_PATH"):
+        candidates.append(Path(os.environ["STUDY_DESK_UI_PATH"]).expanduser())
+    candidates.append(Path(__file__).resolve().parent.parent
+                      / "share" / "study-tui" / "study_ui.py")  # repo + wheel vendor
     ...  # spec_from_file_location("study_ui", ...) → exec_module → sys.modules["study_ui"]
 ```
 
-`vault-ai` then loads `vault-ask` the same way (`SourceFileLoader("vault_ask_lib", ...)` over `~/.local/bin/vault-ask`, falling back to the repo copy). This works because **`vault-ask` has no side effects at import time**: `main()` is only called under `if __name__ == "__main__"`, so `vault-ai` gets `VaultIndex`, `build_rag_messages`, `MLXSession`, `write_cached_summary`, etc. for free, and both programs always run the same retrieval code.
+`vault-ai` then loads `vault-ask` the same way (`SourceFileLoader("vault_ask_lib", ...)` over the sibling `bin/vault-ask`, falling back to `~/.local/bin/vault-ask`). This works because **`vault-ask` has no side effects at import time**: `main()` is only called under `if __name__ == "__main__"`, so `vault-ai` gets `VaultIndex`, `build_rag_messages`, `MLXSession`, `write_cached_summary`, etc. for free, and both programs always run the same retrieval code.
 
 `course` and `vault-ai` each also carry a `_gui_env()` that prepends `~/.local/bin:/opt/homebrew/bin` to `PATH` for every child process (GUI launches don't source `.zshrc`).
 
@@ -110,7 +110,7 @@ Owned by both apps:
 
 `main()` modes: single-shot Q&A, interactive REPL, `--quiz`, `--search-only`, `--summarize-file`, `--summarize-missing`, `--warm` / `--warm-daemon`. Everything else in the file is functions that `vault-ai` imports.
 
-### 3.3 `course` — Course Hub
+### 3.3 `course` — Study Desk
 
 - **`CourseStore`** (no curses) builds an in-memory model of the vault:
   - Scans `~/vault/Classes/<Course>/`: root `.md` (docs: `Index.md`, `Syllabus.md`, `Modules.md` first), `Assignments/*.md`, `Notes/**/*.md` (human notes), `Transcripts/**` (`.md`/`.txt`/`.srt`), `Files/*.{txt,srt}`, and `AI/**/*.md`.
@@ -134,7 +134,7 @@ Owned by both apps:
 
 ### 3.5 `todo` — task storage consumers/owners
 
-`todo` owns the schema (`tasks(id, parent_id, title, completed, due_epoch, has_time, est_mins, spent_mins, priority, tag, recur, collapsed, position, reminder_uuid, created_at, updated_at)`, plus `focus_state` and `canvas_links`). `course` and `canvas-sync` create the same tables with `CREATE TABLE IF NOT EXISTS` for safety. The to-do tag for course tasks is the **course folder name**, titles are `<Course>: <Title>`. `reminder_uuid` links a top-level task to an Apple Reminder; the bridge (`scripts/reminders-bridge.swift`, compiled to `bin/.local/bin/reminders-bridge`) syncs bidirectionally against that "Tasks" list on `todo sync`: it pulls completion/due changes and incomplete reminders created on iPhone, imports them, and pushes local top-level open tasks that have no `reminder_uuid` yet.
+`todo` owns the schema (`tasks(id, parent_id, title, completed, due_epoch, has_time, est_mins, spent_mins, priority, tag, recur, collapsed, position, reminder_uuid, created_at, updated_at)`, plus `focus_state` and `canvas_links`). `course` and `canvas-sync` create the same tables with `CREATE TABLE IF NOT EXISTS` for safety. The to-do tag for course tasks is the **course folder name**, titles are `<Course>: <Title>`. `reminder_uuid` links a top-level task to an Apple Reminder; the bridge (`scripts/reminders-bridge.swift`, compiled to `bin/reminders-bridge`) syncs bidirectionally against that "Tasks" list on `todo sync`: it pulls completion/due changes and incomplete reminders created on iPhone, imports them, and pushes local top-level open tasks that have no `reminder_uuid` yet.
 
 ### 3.6 `open-doc.sh` — the single window factory
 
@@ -156,7 +156,7 @@ There is no third-party MLX SDK integration beyond PyPI `mlx-lm`, and no server 
 
 **Where it lives / how it's found** (`resolve_mlx_server_bin`):
 1. `$VAULT_ASK_MLX_SERVER_BIN` if set and executable.
-2. `~/.local/share/study-tui-venv/bin/mlx_lm.server` (the PEP-668-safe venv from `install.sh study-tools`, built with `uv venv` + `uv pip install mlx-lm`, or `python3 -m venv` + `pip install mlx-lm`).
+2. `~/.local/share/study-desk/venv/bin/mlx_lm.server` (the PEP-668-safe venv from `./install.sh`, built with `uv venv` + `uv pip install mlx-lm`, or `python3 -m venv` + `pip install mlx-lm`); the one-time legacy `~/.local/share/study-tui-venv` is still recognised.
 3. `mlx_lm.server` on `_gui_env()` PATH (observed at `~/.local/bin/mlx_lm.server` on this machine).
 4. `~/.local/bin/mlx_lm.server`.
 
@@ -422,7 +422,7 @@ If the question matches `PROGRESS_QUERY_RE` (due, deadline, upcoming, completed,
 | `${TMPDIR}/vault-ask-mlx.<uid>.log` | text | stderr of `mlx_lm.server` | `MLXSession` |
 | `~/.config/canvas-sync/config.env` | env file, `0600` | `CANVAS_ICS_URL`, optional `CANVAS_BASE_URL/API_TOKEN`, `COURSE_ALIASES`, `STUDY_DESK_VAULT_DIR`, `TODO_DB_PATH`, `VAULT_ASK_*`, `LECTUREDL_AUTO_SUMMARIZE`, `WHISPER_MODEL`, `STUDY_TUI_THEME` | `canvas-sync --init` / user |
 | `~/.local/share/whisper/ggml-*.bin` | model | whisper.cpp weights | `install.sh` / `lecturedl` |
-| `~/.local/share/study-tui-venv/` | venv | `mlx-lm` + `mlx_lm.server` (if used) | `install.sh` |
+| `~/.local/share/study-desk/venv/` | venv | `mlx-lm` + `mlx_lm.server` (if used) | `install.sh` |
 | `~/.cache/huggingface/hub/models--mlx-community--Qwen3.5-4B-4bit` | HF cache | downloaded model weights | `mlx_lm.server` on first start |
 
 **`ui.json` keys** (validate new keys in `_normalize_prefs` *and* `PANE_PREFS` for booleans):
@@ -477,7 +477,7 @@ Env overrides that win over the file: `STUDY_TUI_THEME`, `STUDY_DESK_OPEN_MODE`,
 | Tier 1 tmux Quick Terminal (`control+space`) | `quick:7` → `course` (pre-warmed by `scripts/quick-tmux.sh`) |
 | Tier 2 float | `float-tui.sh course` (`Hyper+=`) — single `[FLOAT]` slot, pinned on top |
 | Kanata/AeroSpace | `Hyper+[` → `quick-tmux.sh switch course` |
-| Omarchy menu (`Alt+Space`) | `Course Hub (Tiled)`, `Vault AI Assistant (vault-ai)`, `Lecture Downloader & Transcriber` |
+| Omarchy menu (`Alt+Space`) | `Study Desk (Tiled)`, `Vault AI Assistant (vault-ai)`, `Lecture Downloader & Transcriber` |
 
 Inside `course`, `Space`/`?` opens Which-Key; inside `vault-ai`, `?`/`/help` does.
 

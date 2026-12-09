@@ -609,13 +609,8 @@ def detect_ai_models(include_ollama: bool = True) -> List[Dict[str, str]]:
 
 def detect_os_hooks() -> Dict[str, bool]:
     sketchybar = bool(shutil.which("sketchybar")) or os.path.isfile("/opt/homebrew/bin/sketchybar")
-    reminders = (
-        os.path.isfile(os.path.expanduser("~/.local/bin/reminders-bridge"))
-        or os.path.isfile(os.path.expanduser("~/dotfiles/bin/.local/bin/reminders-bridge"))
-        or os.path.isfile(os.path.expanduser("~/dotfiles/scripts/reminders-bridge.swift"))
-    )
-    windowing = os.path.isfile(os.path.expanduser("~/dotfiles/scripts/open-doc.sh"))
-    windowing = windowing and (
+    reminders = os.path.isfile(os.path.expanduser("~/.local/bin/reminders-bridge"))
+    windowing = bool(find_open_doc_script()) and (
         os.path.isdir("/Applications/Ghostty.app")
         or bool(shutil.which("ghostty"))
     )
@@ -2396,8 +2391,8 @@ def open_in_obsidian(filepath: str, vault_root: Optional[str] = None) -> Tuple[b
 
 _KIT_ROOT = os.path.dirname(os.path.realpath(__file__))
 OPEN_DOC_CANDIDATES: Tuple[str, ...] = (
-    # Sibling of the extracted bundle (repo/bin/.local/share/study-tui -> repo/scripts).
-    os.path.normpath(os.path.join(_KIT_ROOT, "..", "..", "..", "..", "scripts", "open-doc.sh")),
+    # Optional windowing bridge owned by ~/dotfiles (not part of study-desk).
+    os.path.expanduser(os.environ.get("STUDY_DESK_OPEN_DOC", "")),
     os.path.expanduser("~/dotfiles/scripts/open-doc.sh"),
     os.path.expanduser("~/.local/bin/open-doc"),
 )

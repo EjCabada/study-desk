@@ -15,7 +15,8 @@ WHISPER_DIR="$HOME/.local/share/whisper"
 WHISPER_MODEL="$WHISPER_DIR/ggml-large-v3-turbo.bin"
 WHISPER_URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin"
 WHISPER_MIN_BYTES=104857600
-MLX_VENV="$HOME/.local/share/study-tui-venv"
+MLX_VENV="$HOME/.local/share/study-desk/venv"
+LEGACY_MLX_VENV="$HOME/.local/share/study-tui-venv"
 UI_PREFS="$HOME/.local/state/study-desk/ui.json"
 ARCH="$(uname -m 2>/dev/null || echo unknown)"
 
@@ -73,6 +74,9 @@ if [[ "$ARCH" != "arm64" ]]; then
   note "Not Apple Silicon (arch=$ARCH) — skipping mlx-lm venv; Ollama fallback still works."
 elif [[ -x "$MLX_VENV/bin/mlx_lm.server" ]]; then
   ok "MLX venv already present: $MLX_VENV/bin/mlx_lm.server"
+elif [[ -x "$LEGACY_MLX_VENV/bin/mlx_lm.server" ]]; then
+  MLX_VENV="$LEGACY_MLX_VENV"
+  note "Using legacy MLX venv: $MLX_VENV (delete it after re-running this installer to migrate)"
 elif (( DRY_RUN )); then
   note "[dry-run] would create $MLX_VENV and install mlx-lm (uv venv + uv pip install mlx-lm)"
 else
@@ -202,6 +206,67 @@ for tool in course vault-ai vault-ask canvas-sync lecturedl; do
     ok "linked $tool -> $src"
   fi
 done
+
+# ---------------------------------------------------------------------------
+# 6. Runtime dependency audit (every external command the tools may call)
+# ---------------------------------------------------------------------------
+step "Auditing runtime dependencies (required vs optional fallbacks)"
+audit_missing=0
+audit_optional=0
+have_cmd() { command -v "$1" >/dev/null 2>&1; }
+check_dep() {
+  local cmd="$1" label="$2" kind="${3:-optional}" explicit="${4:-}"
+  if [[ -n "$explicit" && -x "$explicit" ]]; then
+    ok "$label: $explicit"
+  elif have_cmd "$cmd"; then
+    ok "$label: $(command -v "$cmd")"
+  elif [[ "$kind" == "required" ]]; then
+    warn "$label missing ($cmd) — install it before using that feature"
+    audit_missing=$((audit_missing + 1))
+  else
+    note "$label missing ($cmd) — optional; the TUI falls back gracefully"
+    audit_optional=$((audit_optional + 1))
+  fi
+}
+
+if have_cmd python3 && python3 -c 'import sqlite3' >/dev/null 2>&1; then
+  ok "python3 + sqlite3 module: $(command -v python3)"
+else
+  warn "python3/sqlite3 module missing — study-desk requires Python >= 3.9"
+  audit_missing=$((audit_missing + 1))
+fi
+check_dep ffmpeg "ffmpeg (lecturedl media)" required
+check_dep ffprobe "ffprobe (lecturedl media)" required
+if have_cmd whisper-cli || have_cmd whisper-cpp; then
+  ok "whisper-cli/whisper-cpp: $(command -v whisper-cli 2>/dev/null || command -v whisper-cpp)"
+else
+  warn "whisper-cli missing — lecturedl transcription needs whisper-cpp"
+  audit_missing=$((audit_missing + 1))
+fi
+check_dep uv "uv (MLX venv builder; python3 -m venv fallback)" optional
+check_dep curl "curl (Whisper model download)" optional
+check_dep mlx_lm.server "mlx_lm.server (native MLX backend)" optional "$MLX_VENV/bin/mlx_lm.server"
+check_dep ollama "ollama (fallback backend / embeddings)" optional
+check_dep rg "ripgrep (Telescope grep; Python scan fallback)" optional
+check_dep jq "jq (optional JSON helper)" optional
+check_dep sqlite3 "sqlite3 CLI (todos.db tooling)" optional
+check_dep fzf "fzf (lecturedl pickers)" optional
+check_dep canvas-sync "canvas-sync" optional "$HOME/.local/bin/canvas-sync"
+check_dep course "course" optional "$HOME/.local/bin/course"
+check_dep vault-ai "vault-ai" optional "$HOME/.local/bin/vault-ai"
+check_dep vault-ask "vault-ask" optional "$HOME/.local/bin/vault-ask"
+check_dep lecturedl "lecturedl" optional "$HOME/.local/bin/lecturedl"
+check_dep reminders-bridge "reminders-bridge (Reminders hook)" optional
+check_dep sketchybar "sketchybar (Study Mode bar)" optional
+check_dep aerospace "aerospace (window tiling)" optional
+check_dep todo "todo (todos.db integration)" optional
+if [[ -x "$HOME/dotfiles/scripts/open-doc.sh" || -x "$HOME/.local/bin/open-doc" ]]; then
+  ok "open-doc.sh (Ghostty document opener)"
+else
+  note "open-doc.sh missing — document open falls back to Obsidian"
+  audit_optional=$((audit_optional + 1))
+fi
+note "Audit: $audit_missing required gap(s), $audit_optional optional gap(s)."
 
 step "Done."
 if [[ "$ARCH" = "arm64" ]]; then

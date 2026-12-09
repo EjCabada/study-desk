@@ -44,10 +44,17 @@ CONFIG_ENV_PATH = os.path.expanduser("~/.config/canvas-sync/config.env")
 def _load_study_ui():
     if "study_ui" in sys.modules:
         return sys.modules["study_ui"]
-    candidates = (
-        Path(__file__).resolve().parent.parent / "share" / "study-tui" / "study_ui.py",
-        Path(os.path.expanduser("~/.local/share/study-tui/study_ui.py")),
-        Path(os.path.expanduser("~/dotfiles/bin/.local/share/study-tui/study_ui.py")),
+    # The kit is always shipped next to the CLIs: repo checkout
+    # (<repo>/share/study-tui) or an installed wheel
+    # (study_desk/_vendor/share/study-tui). STUDY_DESK_UI_PATH is an explicit
+    # escape hatch for tests/packagers; there is intentionally no fallback to
+    # the retired dotfiles stow location.
+    candidates = []
+    override = os.environ.get("STUDY_DESK_UI_PATH", "").strip()
+    if override:
+        candidates.append(Path(os.path.expanduser(override)))
+    candidates.append(
+        Path(__file__).resolve().parent.parent / "share" / "study-tui" / "study_ui.py"
     )
     for cand in candidates:
         if cand.is_file():
@@ -57,7 +64,10 @@ def _load_study_ui():
                 sys.modules["study_ui"] = mod
                 spec.loader.exec_module(mod)
                 return mod
-    raise RuntimeError("Unable to locate study_ui.py in ~/.local/share/study-tui/")
+    raise RuntimeError(
+        "Unable to locate study_ui.py; expected <study-desk>/share/study-tui/study_ui.py "
+        "(or study_desk/_vendor/share/study-tui/study_ui.py in an installed wheel)"
+    )
 
 
 ui = _load_study_ui()
@@ -72,27 +82,22 @@ SKETCHYBAR_CANDIDATES = (
 TODO_CANDIDATES = (
     os.path.expanduser("~/.local/bin/todo"),
     os.path.join(_BIN_DIR, "todo"),
-    os.path.expanduser("~/dotfiles/bin/.local/bin/todo"),
 )
 CANVAS_SYNC_CANDIDATES = (
-    os.path.expanduser("~/.local/bin/canvas-sync"),
     os.path.join(_BIN_DIR, "canvas-sync"),
-    os.path.expanduser("~/dotfiles/bin/.local/bin/canvas-sync"),
+    os.path.expanduser("~/.local/bin/canvas-sync"),
 )
 LECTUREDL_CANDIDATES = (
-    os.path.expanduser("~/.local/bin/lecturedl"),
     os.path.join(_BIN_DIR, "lecturedl"),
-    os.path.expanduser("~/dotfiles/bin/.local/bin/lecturedl"),
+    os.path.expanduser("~/.local/bin/lecturedl"),
 )
 VAULT_ASK_CANDIDATES = (
     os.path.join(_BIN_DIR, "vault-ask"),           # sibling in this repo (self-contained)
     os.path.expanduser("~/.local/bin/vault-ask"),
-    os.path.expanduser("~/dotfiles/bin/.local/bin/vault-ask"),
 )
 VAULT_AI_CANDIDATES = (
     os.path.join(_BIN_DIR, "vault-ai"),
     os.path.expanduser("~/.local/bin/vault-ai"),
-    os.path.expanduser("~/dotfiles/bin/.local/bin/vault-ai"),
 )
 TOGGLE_STUDY_CANDIDATES = (
     os.path.expanduser("~/.config/sketchybar/plugins/toggle_study_mode.sh"),
@@ -1963,14 +1968,18 @@ class CourseTUI:
         return f"{self._breadcrumb()}    {items}{suffix}"
 
     # ------------------------------------------------------------- home screen
-    HOME_ART: Tuple[str, ...] = tuple(
-        r"""███████╗████████╗██╗   ██╗██████╗ ██╗   ██╗██████╗ ███████╗███████╗██╗  ██╗
-██╔════╝╚══██╔══╝██║   ██║██╔══██╗╚██╗ ██╔╝██╔══██╗██╔════╝██╔════╝██║ ██╔╝
-███████╗   ██║   ██║   ██║██║  ██║ ╚████╔╝ ██║  ██║█████╗  ███████╗█████╔╝
-╚════██║   ██║   ██║   ██║██║  ██║  ╚██╔╝  ██║  ██║██╔══╝  ╚════██║██╔═██╗
-███████║   ██║   ╚██████╔╝██████╔╝   ██║   ██████╔╝███████╗███████║██║  ██╗
-╚══════╝   ╚═╝    ╚═════╝ ╚═════╝    ╚═╝   ╚═════╝ ╚══════╝╚══════╝╚═╝  ╚═╝""".splitlines()
+    # Pure ASCII: no UTF-8 box-drawing/block glyphs, so the banner renders
+    # identically in Ghostty Quick Terminal, tmux, and C/POSIX locales.
+    HOME_ART: Tuple[str, ...] = (
+        " ####  #####  #   #  ####   #   #     ####   #####   ####  #   #",
+        "#        #    #   #  #   #  #   #     #   #  #      #      #  #",
+        " ###     #    #   #  #   #   # #      #   #  ####    ###   ###",
+        "    #    #    #   #  #   #    #       #   #  #          #  #  #",
+        "####     #     ###   ####     #       ####   #####  ####   #   #",
     )
+    # Below this height (e.g. Ghostty Quick Terminal at 52%), skip the art and
+    # tighten the header so all five actions + Top 3 courses stay visible.
+    HOME_COMPACT_HEIGHT = 26
 
     def _top_courses(self, limit: int = 3) -> List[Dict[str, Any]]:
         scored: List[Tuple[float, int, str, Dict[str, Any], Optional[Dict[str, Any]]]] = []
@@ -1998,9 +2007,9 @@ class CourseTUI:
         rows: List[Dict[str, Any]] = [
             {"kind": "action", "id": "hub", "key": "Enter", "label": "Open Study Desk"},
             {"kind": "action", "id": "settings", "key": "s", "label": "Settings"},
-            {"kind": "action", "id": "theme", "key": "t", "label": "Change Theme"},
+            {"kind": "action", "id": "theme", "key": "t", "label": "Theme"},
             {"kind": "action", "id": "vault_ai", "key": "a", "label": "Vault AI"},
-            {"kind": "action", "id": "upload", "key": "u", "label": "Upload / Import File"},
+            {"kind": "action", "id": "upload", "key": "u", "label": "Upload"},
             {"kind": "header", "label": "Top 3 Active / Upcoming Courses"},
         ]
         for entry in self._top_courses(3):
@@ -2036,22 +2045,34 @@ class CourseTUI:
             self._safe_addnstr(0, max(0, w - len(be_lbl) - 2), be_lbl + " ", len(be_lbl) + 1,
                                ui.special("header_accent"))
 
-        y = 2
-        art = self.HOME_ART
-        art_w = max(len(line) for line in art)
-        if w >= art_w + 4 and h >= 20:
-            for i, line in enumerate(art):
-                self._safe_addnstr(y + i, max(0, (w - art_w) // 2), line, len(line),
-                                   ui.attr("accent", "base", bold=True))
-            y += len(art) + 1
+        compact = h < self.HOME_COMPACT_HEIGHT
+        if compact:
+            # One header line instead of the six-line banner. y=1 keeps nine
+            # rows (5 actions + 1 section header + Top 3) visible at h>=14.
+            y = 1
+            self._safe_addnstr(y, 2, "STUDY DESK", max(1, w - 4),
+                               ui.attr("accent", "base", bold=True))
+            tagline = "  · study, without the tab hunt"
+            if w >= 18 + len(tagline):
+                self._safe_addnstr(y, 14, tagline, max(1, w - 14),
+                                   ui.attr("muted", "base"))
+            body_top = 2
         else:
-            self._safe_addnstr(y, 2, "STUDY DESK", max(1, w - 4), ui.attr("accent", "base", bold=True))
-            y += 2
-        self._safe_addnstr(y, 2, "study, without the tab hunt", max(1, w - 4),
-                           ui.attr("muted", "base"))
-        y += 1
-
-        body_top = y
+            y = 2
+            art = self.HOME_ART
+            art_w = max(len(line) for line in art)
+            if w >= art_w + 4:
+                for i, line in enumerate(art):
+                    self._safe_addnstr(y + i, max(0, (w - art_w) // 2), line, len(line),
+                                       ui.attr("accent", "base", bold=True))
+                y += len(art) + 1
+            else:
+                self._safe_addnstr(y, 2, "STUDY DESK", max(1, w - 4),
+                                   ui.attr("accent", "base", bold=True))
+                y += 2
+            self._safe_addnstr(y, 2, "study, without the tab hunt", max(1, w - 4),
+                               ui.attr("muted", "base"))
+            body_top = y + 1
         list_h = max(1, h - 3 - body_top)
         # Keep the selected row visible in a short terminal.
         row_off = max(0, min(sel_row - list_h + 1, len(rows) - list_h))
@@ -2080,11 +2101,17 @@ class CourseTUI:
                                    ui.attr(role, "base"))
             self.hits.add(ry, 1, 1, w - 2, "home_row", idx)
 
-        hints = [
-            ("↑/↓", "Select"), ("Enter", "Open"), ("s", "Settings"),
-            ("t", "Theme"), ("a", "Vault AI"), ("u", "Upload"),
-            ("?", "Keys"), ("q", "Quit"),
-        ]
+        if compact:
+            hints = [
+                ("↑/↓", "Select"), ("Enter", "Open"), ("s", "Settings"),
+                ("t", "Theme"), ("q", "Quit"),
+            ]
+        else:
+            hints = [
+                ("↑/↓", "Select"), ("Enter", "Open"), ("s", "Settings"),
+                ("t", "Theme"), ("a", "Vault AI"), ("u", "Upload"),
+                ("?", "Keys"), ("q", "Quit"),
+            ]
         ui.draw_bottom_bars(self.stdscr, hints, "Study Desk Home", right_status="home")
         self.stdscr.refresh()
 

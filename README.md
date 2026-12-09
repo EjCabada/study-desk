@@ -20,7 +20,7 @@ uv tool install .        # or: pipx install .
 
 | Command       | What it does                                                        |
 | :------------ | :------------------------------------------------------------------ |
-| `course`      | Course Hub TUI — browse `~/vault/Classes/` + todos.db, preview Markdown |
+| `course`      | Study Desk TUI — browse `~/vault/Classes/` + todos.db, preview Markdown |
 | `vault-ai`    | Persistent three-pane RAG chat workspace (`~/.local/share/vault-ai/chats.db`) |
 | `vault-ask`   | RAG / quiz CLI + importable engine (BM25+RRF, MLX or Ollama backend) |
 | `canvas-sync` | Canvas `.ics`/API → Markdown + `todos.db` sync                       |
@@ -33,7 +33,7 @@ uv tool install .        # or: pipx install .
   migrated automatically on first run).
 - Canvas/AI settings: `~/.config/canvas-sync/config.env` (chmod 600).
 - Whisper model: `~/.local/share/whisper/ggml-large-v3-turbo.bin`.
-- MLX venv (Apple Silicon): `~/.local/share/study-tui-venv/`.
+- MLX venv (Apple Silicon): `~/.local/share/study-desk/venv/`.
 
 ## Tests
 

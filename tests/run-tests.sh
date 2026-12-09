@@ -1082,7 +1082,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-echo "== Course Hub: pane focus, Telescope text entry, linked quick note =="
+echo "== Study Desk: pane focus, Telescope text entry, linked quick note =="
 if command -v python3 >/dev/null 2>&1; then
   if python3 -B - "$ROOT" <<'PY'
 import importlib.util
@@ -1193,12 +1193,12 @@ with tempfile.TemporaryDirectory() as tmp:
     assert ct._selected_middle_item().get("path") == note
 PY
   then
-    ok "Course Hub: pane focus, Telescope text entry/no-flash, linked quick note"
+    ok "Study Desk: pane focus, Telescope text entry/no-flash, linked quick note"
   else
-    bad "Course Hub: pane focus, Telescope text entry/no-flash, linked quick note"
+    bad "Study Desk: pane focus, Telescope text entry/no-flash, linked quick note"
   fi
 else
-  skip "Course Hub quick note" "python3 not available"
+  skip "Study Desk quick note" "python3 not available"
 fi
 
 # ---------------------------------------------------------------------------
@@ -1261,10 +1261,26 @@ with tempfile.TemporaryDirectory() as tmp:
     ct.draw_home()
     home_txt = "\n".join(scr.row(y) for y in range(scr.h))
     assert "STUDY DESK · Home" in home_txt
-    for needle in ("[Enter] Open Study Desk", "[s] Settings", "[t] Change Theme",
-                   "[a] Vault AI", "[u] Upload / Import File", "Top 3 Active / Upcoming Courses"):
+    for needle in ("[Enter] Open Study Desk", "[s] Settings", "[t] Theme",
+                   "[a] Vault AI", "[u] Upload", "Top 3 Active / Upcoming Courses"):
         assert needle in home_txt, needle
     assert "REL321" in home_txt and "CSE310" in home_txt
+    # The banner must be pure ASCII: no U+FFFD (replacement diamonds) and no
+    # non-ASCII glyphs that can render as tofu in a C/POSIX-locale terminal.
+    assert "\ufffd" not in "".join(course_mod.CourseTUI.HOME_ART)
+    assert all(ord(ch) < 128 for line in course_mod.CourseTUI.HOME_ART for ch in line)
+    # Ghostty Quick Terminal is ~52% height: every action and all Top 3
+    # courses must remain visible without scrolling.
+    for short_h in (14, 18, 22, 25):
+        short = tui_probe.RecordingScreen(short_h, 120)
+        short_ct = course_mod.CourseTUI(short, scene["classes"], os.path.join(tmp, "todos.db"))
+        short_ct.show_home = True
+        short_ct.draw_home()
+        short_txt = "\n".join(short.row(y) for y in range(short.h))
+        for needle in ("[Enter] Open Study Desk", "[s] Settings", "[t] Theme",
+                       "[a] Vault AI", "[u] Upload", "Top 3 Active / Upcoming Courses"):
+            assert needle in short_txt, (short_h, needle)
+        assert "REL321" in short_txt and "CSE310" in short_txt, short_h
     ct.home_idx = 5
     ct._dispatch_home_row()
     assert ct.show_home is False and ct.pane == 1
@@ -1393,6 +1409,188 @@ PY
   fi
 else
   skip "Home/Settings" "python3 not available"
+fi
+
+# ---------------------------------------------------------------------------
+echo "== Cross-repo link, path & dependency audit =="
+if command -v python3 >/dev/null 2>&1; then
+  if STUDY_DESK_REPO="$ROOT" DOTFILES_DIR="${DOTFILES_DIR:-$HOME/dotfiles}" python3 -B - "$ROOT" <<'PY'
+import ast
+import os
+import re
+import subprocess
+import sys
+
+root = os.path.realpath(sys.argv[1])
+dotfiles = os.path.realpath(os.path.expanduser(os.environ.get("DOTFILES_DIR", "~/dotfiles")))
+errors = []
+
+
+def fail(msg):
+    errors.append(msg)
+
+
+def tracked(repo):
+    try:
+        return subprocess.check_output(["git", "-C", repo, "ls-files"], text=True).splitlines()
+    except Exception:
+        out = []
+        for base, dirs, files in os.walk(repo):
+            dirs[:] = [d for d in dirs if d not in (".git", "__pycache__")]
+            for name in files:
+                out.append(os.path.relpath(os.path.join(base, name), repo))
+        return out
+
+
+def read(path):
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        return fh.read()
+
+
+code_exts = (".py", ".sh", ".toml", ".bash")
+STUDY_LITERALS = (
+    (re.compile(r"(?:~|\$HOME)/\.local/share/study-tui(?!-venv)(?:/|$)"), "retired ~/.local/share/study-tui path"),
+    (re.compile(r"bin/\.local/share/study-tui"), "retired bin/.local/share/study-tui path"),
+    (re.compile(r"(?:~|\$HOME)/dotfiles/bin"), "retired ~/dotfiles/bin fallback"),
+    (re.compile(r"/\.local/share/study-tui-venv"), "retired study-tui-venv path (legacy migration only)"),
+)
+DOTFILES_LITERALS = (
+    (re.compile(r"(?:~|\$HOME)/\.local/share/study-tui(?!-venv)(?:/|$)"), "retired ~/.local/share/study-tui path"),
+    (re.compile(r"bin/\.local/share/study-tui"), "retired bin/.local/share/study-tui path"),
+    (re.compile(r"(?:~|\$HOME)/dotfiles/bin/\.local/share/study-tui"), "retired dotfiles study-tui fallback"),
+)
+
+
+def scan_literals(repo, patterns):
+    for rel in tracked(repo):
+        if not rel.endswith(code_exts) or rel.startswith("tests/"):
+            continue
+        path = os.path.join(repo, rel)
+        if not os.path.isfile(path):
+            continue
+        for lineno, line in enumerate(read(path).splitlines(), 1):
+            low = line.lower()
+            if any(word in low for word in ("legacy", "migrat", "retired", "removed")):
+                continue
+            for pat, label in patterns:
+                if pat.search(line):
+                    fail(f"{rel}:{lineno}: {label}: {line.strip()[:140]}")
+
+
+def scan_env_refs(repo, label, base, pattern):
+    for rel in tracked(repo):
+        if not rel.endswith(code_exts) or rel.startswith("tests/"):
+            continue
+        path = os.path.join(repo, rel)
+        if not os.path.isfile(path):
+            continue
+        for lineno, line in enumerate(read(path).splitlines(), 1):
+            for match in re.finditer(pattern, line):
+                tail = match.group(1).rstrip(".,;:)\"'`")
+                if not tail or any(ch in tail for ch in "$*{}<>"):
+                    continue
+                target = os.path.join(base, tail)
+                if not os.path.exists(target):
+                    fail(f"{rel}:{lineno}: missing {label} path: {match.group(0)}")
+
+
+def check_ufffd(repo):
+    for rel in tracked(repo):
+        path = os.path.join(repo, rel)
+        if not os.path.isfile(path):
+            continue
+        try:
+            data = open(path, "rb").read()
+        except OSError:
+            continue
+        if b"\xef\xbf\xbd" in data:
+            fail(f"{rel}: contains U+FFFD bytes")
+
+
+# 1. The checkout and every CLI wrapper must be complete and executable.
+TOOLS = ("course", "vault-ai", "vault-ask", "canvas-sync", "lecturedl")
+for tool in TOOLS:
+    path = os.path.join(root, "bin", tool)
+    if not os.path.isfile(path):
+        fail(f"missing study-desk tool: bin/{tool}")
+    elif not os.access(path, os.X_OK):
+        fail(f"study-desk tool is not executable: bin/{tool}")
+ui_path = os.path.join(root, "share", "study-tui", "study_ui.py")
+if not os.path.isfile(ui_path):
+    fail("missing shared UI kit: share/study-tui/study_ui.py")
+
+# 2. No retired paths may remain in production code.
+scan_literals(root, STUDY_LITERALS)
+scan_env_refs(root, "dotfiles", dotfiles, r"(?:~|\$HOME)/dotfiles/([A-Za-z0-9_./-]+)")
+
+# 3. pyproject must expose every tool, including the bash lecturedl pipeline.
+pyproject = read(os.path.join(root, "pyproject.toml"))
+declared = dict(re.findall(r'^([A-Za-z0-9_-]+)\s*=\s*"study_desk\.entrypoints:([A-Za-z0-9_]+)"', pyproject, re.M))
+for tool in TOOLS:
+    if tool not in declared:
+        fail(f"pyproject.toml is missing [project.scripts] {tool}")
+entrypoints = read(os.path.join(root, "study_desk", "entrypoints.py"))
+for tool, func in declared.items():
+    if f"def {func}(" not in entrypoints:
+        fail(f"entrypoints.py is missing def {func}() for {tool}")
+
+# 4. Runtime dependencies must be acknowledged by the installer, not assumed.
+install = read(os.path.join(root, "install.sh"))
+for dep in ("ffmpeg", "ffprobe", "whisper-cli", "uv", "mlx_lm.server",
+            "rg", "jq", "sqlite3", "reminders-bridge", "sketchybar", "aerospace"):
+    if dep not in install:
+        fail(f"install.sh does not audit runtime dependency: {dep}")
+
+# 5. Python imports in shipped tools must be stdlib (no undeclared pip package).
+stdlib = getattr(sys, "stdlib_module_names", None)
+if stdlib:
+    for rel in [f"bin/{t}" for t in TOOLS if t != "lecturedl"] + [
+            "share/study-tui/study_ui.py", "study_desk/entrypoints.py"]:
+        tree = ast.parse(read(os.path.join(root, rel)), filename=rel)
+        for node in ast.walk(tree):
+            mods = []
+            if isinstance(node, ast.Import):
+                mods = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                mods = [node.module]
+            for mod in mods:
+                top = mod.split(".")[0]
+                if top in ("__future__", "study_ui", "vault_ask_lib"):
+                    continue
+                if top not in stdlib:
+                    fail(f"{rel}: non-stdlib import '{top}' is not declared in pyproject.toml")
+
+# 6. Dotfiles must hold thin wrappers only, never a duplicated kit or stale dir.
+if os.path.isdir(dotfiles):
+    for tool in TOOLS:
+        wrapper = os.path.join(dotfiles, "bin", ".local", "bin", tool)
+        if not os.path.isfile(wrapper):
+            fail(f"dotfiles thin wrapper missing: bin/.local/bin/{tool}")
+            continue
+        body = read(wrapper)
+        if "STUDY_DESK_REPO" not in body or "exec" not in body:
+            fail(f"dotfiles wrapper is not a study-desk exec wrapper: bin/.local/bin/{tool}")
+    if os.path.exists(os.path.join(dotfiles, "bin", ".local", "share", "study-tui")):
+        fail("dotfiles still contains bin/.local/share/study-tui")
+    scan_literals(dotfiles, DOTFILES_LITERALS)
+    scan_env_refs(dotfiles, "study-desk", root, r"(?:~|\$HOME)/Developer/study-desk/([A-Za-z0-9_./-]+)")
+
+check_ufffd(root)
+if os.path.isdir(dotfiles):
+    check_ufffd(dotfiles)
+
+if errors:
+    for err in errors:
+        print(f"      {err}", file=sys.stderr)
+    sys.exit(1)
+PY
+  then
+    ok "cross-repo links, retired paths, entrypoints & dependency audit"
+  else
+    bad "cross-repo links, retired paths, entrypoints & dependency audit"
+  fi
+else
+  skip "cross-repo audit" "python3 not available"
 fi
 
 # ---------------------------------------------------------------------------

@@ -20,6 +20,7 @@ course = "study_desk.entrypoints:course"
 vault-ai = "study_desk.entrypoints:vault_ai"
 vault-ask = "study_desk.entrypoints:vault_ask"
 canvas-sync = "study_desk.entrypoints:canvas_sync"
+lecturedl = "study_desk.entrypoints:lecturedl"
 
 [tool.hatch.build.targets.wheel]
 packages = ["study_desk"]

@@ -41,8 +41,7 @@ DEFAULT_EDITOR = "/opt/homebrew/bin/nvim"
 _BIN_DIR = os.path.dirname(os.path.realpath(__file__))
 VAULT_ASK_CANDIDATES = (
     os.path.join(_BIN_DIR, "vault-ask"),           # sibling in this repo (self-contained)
-    os.path.expanduser("~/.local/bin/vault-ask"),  # installed / stow symlink
-    os.path.expanduser("~/dotfiles/bin/.local/bin/vault-ask"),
+    os.path.expanduser("~/.local/bin/vault-ask"),  # installed binary
 )
 
 
@@ -58,10 +57,17 @@ def _gui_env() -> Dict[str, str]:
 def _load_study_ui():
     if "study_ui" in sys.modules:
         return sys.modules["study_ui"]
-    candidates = (
-        Path(__file__).resolve().parent.parent / "share" / "study-tui" / "study_ui.py",
-        Path(os.path.expanduser("~/.local/share/study-tui/study_ui.py")),
-        Path(os.path.expanduser("~/dotfiles/bin/.local/share/study-tui/study_ui.py")),
+    # The kit is always shipped next to the CLIs: repo checkout
+    # (<repo>/share/study-tui) or an installed wheel
+    # (study_desk/_vendor/share/study-tui). STUDY_DESK_UI_PATH is an explicit
+    # escape hatch for tests/packagers; there is intentionally no fallback to
+    # the retired dotfiles stow location.
+    candidates = []
+    override = os.environ.get("STUDY_DESK_UI_PATH", "").strip()
+    if override:
+        candidates.append(Path(os.path.expanduser(override)))
+    candidates.append(
+        Path(__file__).resolve().parent.parent / "share" / "study-tui" / "study_ui.py"
     )
     for cand in candidates:
         if cand.is_file():
@@ -71,7 +77,10 @@ def _load_study_ui():
                 sys.modules["study_ui"] = mod
                 spec.loader.exec_module(mod)
                 return mod
-    raise RuntimeError("Unable to locate study_ui.py in ~/.local/share/study-tui/")
+    raise RuntimeError(
+        "Unable to locate study_ui.py; expected <study-desk>/share/study-tui/study_ui.py "
+        "(or study_desk/_vendor/share/study-tui/study_ui.py in an installed wheel)"
+    )
 
 
 def _load_vault_ask():
@@ -88,7 +97,10 @@ def _load_vault_ask():
                 # A thin shell wrapper (or a stale symlink) is not importable;
                 # fall through to the next candidate.
                 continue
-    raise RuntimeError("Unable to locate vault-ask module (study-desk bin, ~/.local/bin, or ~/dotfiles/bin/.local/bin)")
+    raise RuntimeError(
+        "Unable to locate vault-ask module; expected study-desk/bin/vault-ask "
+        "or ~/.local/bin/vault-ask"
+    )
 
 
 ui = _load_study_ui()
