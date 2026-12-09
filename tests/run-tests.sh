@@ -78,10 +78,13 @@ del os.environ["STUDY_DESK_VAULT_DIR"]; del os.environ["COURSE_VAULT_DIR"]
 assert ui.cfg_setting({"COURSE_VAULT_DIR": "b"}, "STUDY_DESK_VAULT_DIR", "COURSE_VAULT_DIR") == "b"
 assert ui.cfg_setting({"STUDY_DESK_VAULT_DIR": "a", "COURSE_VAULT_DIR": "b"}, "STUDY_DESK_VAULT_DIR", "COURSE_VAULT_DIR") == "a"
 
-# env_flag / headless / no-probe honor both generations.
+# env_flag / headless / no-probe honor both generations. (The suite exports
+# STUDY_DESK_HEADLESS=1 globally, so clear it here to test both flags directly.)
+os.environ.pop("STUDY_DESK_HEADLESS", None)
 os.environ["COURSE_HUB_HEADLESS"] = "1"
 assert ui.headless_enabled() is True and ui.no_probe_enabled() is False
 del os.environ["COURSE_HUB_HEADLESS"]
+assert ui.headless_enabled() is False
 os.environ["STUDY_DESK_NO_PROBE"] = "1"
 assert ui.no_probe_enabled() is True and ui.headless_enabled() is False
 del os.environ["STUDY_DESK_NO_PROBE"]

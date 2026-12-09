@@ -40,8 +40,8 @@ DEFAULT_CHATS_DB = os.path.expanduser("~/.local/share/vault-ai/chats.db")
 DEFAULT_EDITOR = "/opt/homebrew/bin/nvim"
 _BIN_DIR = os.path.dirname(os.path.realpath(__file__))
 VAULT_ASK_CANDIDATES = (
-    os.path.expanduser("~/.local/bin/vault-ask"),
-    os.path.join(_BIN_DIR, "vault-ask"),
+    os.path.join(_BIN_DIR, "vault-ask"),           # sibling in this repo (self-contained)
+    os.path.expanduser("~/.local/bin/vault-ask"),  # installed / stow symlink
     os.path.expanduser("~/dotfiles/bin/.local/bin/vault-ask"),
 )
 
@@ -77,13 +77,18 @@ def _load_study_ui():
 def _load_vault_ask():
     for cand in VAULT_ASK_CANDIDATES:
         if os.path.isfile(cand):
-            loader = importlib.machinery.SourceFileLoader("vault_ask_lib", cand)
-            spec = importlib.util.spec_from_loader("vault_ask_lib", loader)
-            mod = importlib.util.module_from_spec(spec)
-            sys.modules["vault_ask_lib"] = mod
-            loader.exec_module(mod)
-            return mod
-    raise RuntimeError("Unable to locate vault-ask module in ~/.local/bin or ~/dotfiles/bin/.local/bin")
+            try:
+                loader = importlib.machinery.SourceFileLoader("vault_ask_lib", cand)
+                spec = importlib.util.spec_from_loader("vault_ask_lib", loader)
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules["vault_ask_lib"] = mod
+                loader.exec_module(mod)
+                return mod
+            except (SyntaxError, ImportError, OSError):
+                # A thin shell wrapper (or a stale symlink) is not importable;
+                # fall through to the next candidate.
+                continue
+    raise RuntimeError("Unable to locate vault-ask module (study-desk bin, ~/.local/bin, or ~/dotfiles/bin/.local/bin)")
 
 
 ui = _load_study_ui()

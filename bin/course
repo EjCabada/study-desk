@@ -85,13 +85,13 @@ LECTUREDL_CANDIDATES = (
     os.path.expanduser("~/dotfiles/bin/.local/bin/lecturedl"),
 )
 VAULT_ASK_CANDIDATES = (
+    os.path.join(_BIN_DIR, "vault-ask"),           # sibling in this repo (self-contained)
     os.path.expanduser("~/.local/bin/vault-ask"),
-    os.path.join(_BIN_DIR, "vault-ask"),
     os.path.expanduser("~/dotfiles/bin/.local/bin/vault-ask"),
 )
 VAULT_AI_CANDIDATES = (
-    os.path.expanduser("~/.local/bin/vault-ai"),
     os.path.join(_BIN_DIR, "vault-ai"),
+    os.path.expanduser("~/.local/bin/vault-ai"),
     os.path.expanduser("~/dotfiles/bin/.local/bin/vault-ai"),
 )
 TOGGLE_STUDY_CANDIDATES = (
