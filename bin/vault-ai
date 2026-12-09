@@ -1,0 +1,2340 @@
+#!/usr/bin/env python3
+# @subsystem: courses
+# @triggers: cli (vault-ai), course TUI (a / w), omarchy-menu.sh
+# @reads: ~/.config/canvas-sync/config.env, ~/vault/*, ~/.local/share/todo-tui/todos.db, ~/.local/share/vault-ai/chats.db, ~/.local/state/study-desk/ui.json
+# @writes: ~/.local/share/vault-ai/chats.db, ~/vault/Classes/*/AI/*, ~/vault/Classes/*/Notes/*, ~/vault/Concepts/*, ~/.local/state/study-desk/ui.json
+# @calls: mlx_lm.server, ollama, vault-ask, nvim ($EDITOR), scripts/open-doc.sh (tile/float), open (Obsidian URI), pbcopy
+"""
+vault-ai — Zero-Polling Persistent Vault AI TUI
+===============================================
+3-pane curses workspace for grounded Vault RAG chats, saved chat history
+(~/.local/share/vault-ai/chats.db), rich Markdown rendering, source/progress
+inspection, cached transcript summarization, web lookup, themes, and mouse.
+"""
+
+from __future__ import annotations
+
+import argparse
+import curses
+import datetime
+import importlib.machinery
+import importlib.util
+import json
+import locale
+import os
+from pathlib import Path
+import queue
+import re
+import signal
+import sqlite3
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+locale.setlocale(locale.LC_ALL, "")
+
+DEFAULT_CHATS_DB = os.path.expanduser("~/.local/share/vault-ai/chats.db")
+DEFAULT_EDITOR = "/opt/homebrew/bin/nvim"
+_BIN_DIR = os.path.dirname(os.path.realpath(__file__))
+VAULT_ASK_CANDIDATES = (
+    os.path.expanduser("~/.local/bin/vault-ask"),
+    os.path.join(_BIN_DIR, "vault-ask"),
+    os.path.expanduser("~/dotfiles/bin/.local/bin/vault-ask"),
+)
+
+
+def _gui_env() -> Dict[str, str]:
+    env = os.environ.copy()
+    extra = f"{os.path.expanduser('~/.local/bin')}:/opt/homebrew/bin"
+    cur = env.get("PATH", "/usr/bin:/bin")
+    if extra not in cur:
+        env["PATH"] = f"{extra}:{cur}"
+    return env
+
+
+def _load_study_ui():
+    if "study_ui" in sys.modules:
+        return sys.modules["study_ui"]
+    candidates = (
+        Path(__file__).resolve().parent.parent / "share" / "study-tui" / "study_ui.py",
+        Path(os.path.expanduser("~/.local/share/study-tui/study_ui.py")),
+        Path(os.path.expanduser("~/dotfiles/bin/.local/share/study-tui/study_ui.py")),
+    )
+    for cand in candidates:
+        if cand.is_file():
+            spec = importlib.util.spec_from_file_location("study_ui", str(cand))
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules["study_ui"] = mod
+                spec.loader.exec_module(mod)
+                return mod
+    raise RuntimeError("Unable to locate study_ui.py in ~/.local/share/study-tui/")
+
+
+def _load_vault_ask():
+    for cand in VAULT_ASK_CANDIDATES:
+        if os.path.isfile(cand):
+            loader = importlib.machinery.SourceFileLoader("vault_ask_lib", cand)
+            spec = importlib.util.spec_from_loader("vault_ask_lib", loader)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["vault_ask_lib"] = mod
+            loader.exec_module(mod)
+            return mod
+    raise RuntimeError("Unable to locate vault-ask module in ~/.local/bin or ~/dotfiles/bin/.local/bin")
+
+
+ui = _load_study_ui()
+va = _load_vault_ask()
+
+
+# ==============================================================================
+# PERSISTENT CHAT STORE (SQLite WAL)
+# ==============================================================================
+class ChatStore:
+    def __init__(self, db_path: str = DEFAULT_CHATS_DB) -> None:
+        self.db_path = os.path.expanduser(db_path)
+        parent = os.path.dirname(self.db_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        return conn
+
+    def _init_schema(self) -> None:
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS sessions (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        title TEXT NOT NULL,
+                        course TEXT NOT NULL DEFAULT '',
+                        focus_file TEXT NOT NULL DEFAULT '',
+                        model TEXT NOT NULL DEFAULT '',
+                        pinned INTEGER NOT NULL DEFAULT 0,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS messages (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                        role TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        sources_json TEXT NOT NULL DEFAULT '[]',
+                        web_json TEXT NOT NULL DEFAULT '[]',
+                        model TEXT NOT NULL DEFAULT '',
+                        created_at INTEGER NOT NULL
+                    );
+                    """
+                )
+        finally:
+            conn.close()
+
+    def create_session(
+        self,
+        title: str = "New Chat",
+        course: str = "",
+        focus_file: str = "",
+        model: str = "",
+    ) -> int:
+        now = int(time.time())
+        conn = self._connect()
+        try:
+            with conn:
+                cur = conn.execute(
+                    """
+                    INSERT INTO sessions (title, course, focus_file, model, pinned, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, 0, ?, ?)
+                    """,
+                    (title.strip() or "New Chat", course or "", focus_file or "", model or "", now, now),
+                )
+                return int(cur.lastrowid)
+        finally:
+            conn.close()
+
+    def list_sessions(self, query: str = "") -> List[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT s.*,
+                       (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS msg_count
+                FROM sessions s
+                ORDER BY s.pinned DESC, s.updated_at DESC, s.id DESC
+                """
+            ).fetchall()
+            items = [dict(r) for r in rows]
+            q = (query or "").strip().lower()
+            if not q:
+                return items
+            return [
+                it for it in items
+                if q in it["title"].lower()
+                or q in it["course"].lower()
+                or q in os.path.basename(it["focus_file"]).lower()
+            ]
+        finally:
+            conn.close()
+
+    def get_session(self, session_id: int) -> Optional[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    def get_messages(self, session_id: int) -> List[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM messages WHERE session_id = ? ORDER BY id ASC",
+                (session_id,),
+            ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["sources"] = json.loads(d.get("sources_json") or "[]")
+                except ValueError:
+                    d["sources"] = []
+                try:
+                    d["web"] = json.loads(d.get("web_json") or "[]")
+                except ValueError:
+                    d["web"] = []
+                out.append(d)
+            return out
+        finally:
+            conn.close()
+
+    def add_message(
+        self,
+        session_id: int,
+        role: str,
+        content: str,
+        sources: Optional[List[Dict[str, Any]]] = None,
+        web: Optional[List[Dict[str, str]]] = None,
+        model: str = "",
+    ) -> int:
+        now = int(time.time())
+        src_json = json.dumps(sources or [])
+        web_json = json.dumps(web or [])
+        conn = self._connect()
+        try:
+            with conn:
+                srow = conn.execute("SELECT title FROM sessions WHERE id = ?", (session_id,)).fetchone()
+                if not srow:
+                    return -1
+                cur = conn.execute(
+                    """
+                    INSERT INTO messages (session_id, role, content, sources_json, web_json, model, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (session_id, role, content, src_json, web_json, model or "", now),
+                )
+                # Auto-title from first user message if still default
+                if (
+                    role == "user"
+                    and (
+                        srow["title"] in ("New Chat", "")
+                        or srow["title"].endswith(" Study")
+                    )
+                ):
+                    clean_t = re.sub(r"\s+", " ", content).strip()[:48]
+                    if len(content.strip()) > 48:
+                        clean_t = clean_t.rstrip() + "…"
+                    conn.execute(
+                        "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?",
+                        (clean_t or "Chat", now, session_id),
+                    )
+                else:
+                    conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (now, session_id))
+                return int(cur.lastrowid)
+        finally:
+            conn.close()
+
+    def rename_session(self, session_id: int, new_title: str) -> None:
+        t = (new_title or "").strip()
+        if not t:
+            return
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?",
+                    (t, int(time.time()), session_id),
+                )
+        finally:
+            conn.close()
+
+    def toggle_pin(self, session_id: int) -> bool:
+        conn = self._connect()
+        try:
+            with conn:
+                row = conn.execute("SELECT pinned FROM sessions WHERE id = ?", (session_id,)).fetchone()
+                if not row:
+                    return False
+                new_val = 0 if row["pinned"] else 1
+                conn.execute("UPDATE sessions SET pinned = ? WHERE id = ?", (new_val, session_id))
+                return bool(new_val)
+        finally:
+            conn.close()
+
+    def update_session_context(
+        self,
+        session_id: int,
+        course: Optional[str] = None,
+        focus_file: Optional[str] = None,
+        model: Optional[str] = None,
+    ) -> None:
+        conn = self._connect()
+        try:
+            with conn:
+                if course is not None:
+                    conn.execute("UPDATE sessions SET course = ? WHERE id = ?", (course, session_id))
+                if focus_file is not None:
+                    conn.execute("UPDATE sessions SET focus_file = ? WHERE id = ?", (focus_file, session_id))
+                if model is not None:
+                    conn.execute("UPDATE sessions SET model = ? WHERE id = ?", (model, session_id))
+        finally:
+            conn.close()
+
+    def clear_messages(self, session_id: int) -> None:
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+                conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (int(time.time()), session_id))
+        finally:
+            conn.close()
+
+    def delete_session(self, session_id: int) -> None:
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        finally:
+            conn.close()
+
+    def export_session_markdown(
+        self,
+        session_id: int,
+        vault_classes_dir: str,
+        concepts_dir: str,
+        title_override: str = "",
+        source_doc_link: str = "",
+        only_last_turn: bool = False,
+    ) -> str:
+        sess = self.get_session(session_id)
+        if not sess:
+            raise ValueError("Session not found")
+        msgs = self.get_messages(session_id)
+        if only_last_turn and msgs:
+            cut = 0
+            for i in range(len(msgs) - 1, -1, -1):
+                if msgs[i]["role"] == "user":
+                    cut = i
+                    break
+            msgs = msgs[cut:]
+        today_str = datetime.date.today().isoformat()
+        raw_title = (title_override or sess["title"] or "AI Chat").strip()
+        raw_title = re.sub(r"^\d{4}-\d{2}-\d{2}[-_ ]*", "", raw_title).strip() or "AI Chat"
+        safe_title = re.sub(r'[\\/:*?"<>|]+', "-", raw_title)
+        safe_title = re.sub(r"\s+", " ", safe_title).strip(" .")[:64] or "AI Chat"
+        course = sess.get("course", "").strip()
+        if course:
+            out_dir = os.path.join(os.path.expanduser(vault_classes_dir), course, "AI")
+        else:
+            out_dir = os.path.join(os.path.expanduser(concepts_dir), "AI")
+        os.makedirs(out_dir, exist_ok=True)
+        fpath = os.path.join(out_dir, f"{safe_title}.md")
+        counter = 2
+        while os.path.exists(fpath):
+            fpath = os.path.join(out_dir, f"{safe_title} ({counter}).md")
+            counter += 1
+
+        lines = [
+            "---",
+            f"course: {course or 'Vault'}",
+            f"date: {today_str}",
+            f"title: {ui.yaml_str(raw_title)}",
+            "type: ai-chat-export",
+            f"model: {sess.get('model') or ''}",
+            "---",
+            "",
+            f"# {raw_title}",
+            "",
+        ]
+        if source_doc_link:
+            lines.extend(["## Linked Documents", "", f"- {source_doc_link}", ""])
+        for m in msgs:
+            role_lbl = "You" if m["role"] == "user" else f"Vault AI ({m.get('model') or 'ollama'})"
+            lines.append(f"## {role_lbl}")
+            lines.append("")
+            lines.append(m["content"].strip())
+            if m.get("sources"):
+                lines.append("")
+                lines.append("**Sources:**")
+                for idx, s in enumerate(m["sources"], 1):
+                    lines.append(f"- `[{idx}]` {s.get('citation', '')}")
+            if m.get("web"):
+                lines.append("")
+                lines.append("**Web Sources:**")
+                for idx, w in enumerate(m["web"], 1):
+                    lines.append(f"- `[W{idx}]` {w.get('title', '')} — {w.get('url', '')}")
+            lines.append("")
+
+        tmp = f"{fpath}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines).rstrip() + "\n")
+        os.replace(tmp, fpath)
+        return fpath
+
+
+# ==============================================================================
+# MARKDOWN RENDERER (RICH SPAN OUTPUT FOR CURSES)
+# ==============================================================================
+INLINE_TOKEN_RE = re.compile(r"(\*\*[^*]+\*\*|`[^`]+`|\[(?:W?\d+)\])")
+
+
+def render_markdown_lines(
+    text: str,
+    width: int,
+) -> List[Tuple[str, List[Tuple[str, str]]]]:
+    """Shared Markdown renderer (identical styling to Study Desk)."""
+    return ui.markdown_rows(text, width)
+
+
+# ==============================================================================
+# WHICH-KEY ACTIONS
+# ==============================================================================
+WHICH_KEY_GROUPS: Tuple[Tuple[str, int, Tuple[Tuple[str, str, str], ...]], ...] = (
+    (
+        "Chat & Prompt",
+        5,
+        (
+            ("i/a", "Ask / Compose", "compose"),
+            ("Enter", "Open / Send (context)", "open_default"),
+            ("y", "Copy Last Reply", "copy_last"),
+            ("e", "Save Chat to AI/", "export"),
+            ("A", "Append Reply to Doc", "append_reply"),
+            ("c", "Switch Course", "switch_course"),
+            ("m", "Switch Model", "switch_model"),
+            ("X", "Clear Chat Msgs", "clear_chat"),
+        ),
+    ),
+    (
+        "Vault & AI",
+        2,
+        (
+            ("o", "Open Source Here", "open_inline"),
+            ("V", "Open Source Floating", "open_float"),
+            ("O", "Open Doc in Obsidian", "open_obsidian"),
+            ("f", "Focus File / Clear", "pick_file"),
+            ("S", "Summarize File", "summarize"),
+            ("w", "Toggle Web Lookup", "toggle_web"),
+            ("t", "Toggle Think Mode", "toggle_think"),
+            ("Q", "Quiz Recent Material", "run_quiz"),
+            ("E", "Exam Quiz (Completed)", "run_quiz_completed"),
+            ("u", "Unload Model RAM", "unload"),
+        ),
+    ),
+    (
+        "Workspace",
+        6,
+        (
+            ("n", "New Chat", "new_chat"),
+            ("p", "Pin / Unpin Chat", "pin_chat"),
+            ("r", "Rename Chat", "rename_chat"),
+            ("d", "Delete Chat", "delete_chat"),
+            ("b", "Toggle Sidebar", "toggle_left"),
+            ("v", "Toggle Inspector", "toggle_right"),
+            ("T", "Switch UI Theme", "theme_picker"),
+            (",", "Settings & AI Model", "settings"),
+        ),
+    ),
+)
+
+HINT_ACTIONS: Tuple[Tuple[str, str], ...] = (
+    ("Enter", "Send/Open"), ("i", "Ask"), ("f", "File"), ("O", "Obsidian"),
+    ("e", "SaveAI"), ("A", "Append"), ("b", "History"), ("v", "Context"),
+    ("Space", "Keys"), ("q", "Quit"),
+)
+
+
+
+# ==============================================================================
+# VAULT-AI CURSES TUI
+# ==============================================================================
+class VaultAITUI:
+    def __init__(
+        self,
+        stdscr: Any,
+        vault_dir: str,
+        concepts_dir: str,
+        db_path: str,
+        chats_db: str,
+        embed_cache: str,
+        model: str,
+        embed_model: str,
+        keep_alive: str,
+        initial_course: Optional[str] = None,
+        initial_file: Optional[str] = None,
+        initial_web: bool = False,
+        initial_prompt: str = "",
+        force_new: bool = False,
+        config_path: str = va.DEFAULT_CONFIG_PATH,
+        backend: Optional[str] = None,
+        thinking: Optional[str] = None,
+    ) -> None:
+        self.stdscr = stdscr
+        self.vault_dir = os.path.expanduser(vault_dir)
+        self.concepts_dir = os.path.expanduser(concepts_dir)
+        self.db_path = os.path.expanduser(db_path)
+        self.embed_cache = os.path.expanduser(embed_cache)
+        self.config_path = os.path.expanduser(config_path)
+        self.config_env = va.load_env_config(self.config_path)
+        self.ui_prefs = ui.load_ui_prefs(config_env=self.config_env)
+        self.theme_name = ui.normalize_theme(self.ui_prefs.get("theme"))
+        self.open_mode = str(self.ui_prefs.get("open_mode") or ui.DEFAULT_OPEN_MODE)
+        if self.open_mode not in ui.OPEN_MODES:
+            self.open_mode = ui.DEFAULT_OPEN_MODE
+
+        self.runtime = va.resolve_runtime_settings(
+            cfg=self.config_env,
+            args_backend=backend,
+            args_model=model,
+            args_thinking=thinking or self.ui_prefs.get("thinking"),
+        )
+        self.backend = self.runtime["backend"]
+        self.model = model or self.runtime["model"]
+        self.embed_model = embed_model
+        self.keep_alive = keep_alive
+        self.thinking_mode = (thinking or self.ui_prefs.get("thinking") or self.runtime["thinking"] or "auto").strip().lower()
+
+        self.store = ChatStore(chats_db)
+        self.pane = 1  # 0=Chats, 1=Conversation, 2=Inspector
+        self.show_left = True
+        self.show_right = True
+        self.chat_idx = 0
+        self.chat_scroll = 0
+        self.msg_scroll = 0
+        self.insp_scroll = 0
+        self.auto_follow = True
+
+        self.web_enabled = initial_web
+        self.palette_open = False
+        self.palette_idx = 0
+        self.chat_filter = ""
+        self.filtering = False
+        # Dedicated composer at the bottom of the conversation pane.
+        self.composing = False
+        self.composer_text = ""
+        self.composer_cursor = 0
+        self.prompt_history: List[str] = []
+        self.hist_idx = 0
+        self._composer_cursor_xy = (0, 0)
+        self.vim = ui.VimNav(half=5)
+        self.status_msg = "Ready"
+        self.hits = ui.HitRegistry()
+        self._pane_bounds: Dict[int, Tuple[int, int, int, int]] = {}
+        self._backend_cache: Tuple[float, str] = (0.0, "")
+
+        self.index = va.VaultIndex(
+            vault_dir=self.vault_dir,
+            concepts_dir=self.concepts_dir,
+            course=initial_course,
+            include_concepts=False,
+        )
+        try:
+            self.index.build()
+        except ValueError:
+            self.index = va.VaultIndex(vault_dir=self.vault_dir, concepts_dir=self.concepts_dir)
+            self.index.build()
+
+        self.focused_file: Optional[Any] = None
+        if initial_file:
+            rfp = va.resolve_file_arg(initial_file, self.index)
+            if rfp:
+                try:
+                    self.focused_file = va.load_focused_file(rfp, self.index)
+                except Exception:
+                    self.focused_file = None
+
+        self.progress = (
+            va.load_course_progress(self.index.resolved_course, self.db_path)
+            if self.index.resolved_course
+            else {"completed_tasks": [], "upcoming_tasks": [], "completed_slugs": []}
+        )
+
+        # Load or create initial chat session (reuse matching scope session unless --new / --prompt)
+        sessions = self.store.list_sessions()
+        want_course = self.index.resolved_course or ""
+        want_file = self.focused_file.file_path if self.focused_file else ""
+        reused_sess: Optional[Dict[str, Any]] = None
+        if not force_new and not initial_prompt and sessions:
+            if initial_course or initial_file:
+                for s in sessions:
+                    if (s.get("course") or "").lower() == want_course.lower() and (s.get("focus_file") or "") == want_file:
+                        reused_sess = s
+                        break
+            else:
+                reused_sess = sessions[0]
+
+        if reused_sess is not None:
+            self.active_session_id = int(reused_sess["id"])
+            if not (initial_course or initial_file):
+                self._sync_context_from_session(reused_sess)
+            for idx_s, s in enumerate(sessions):
+                if int(s["id"]) == self.active_session_id:
+                    self.chat_idx = idx_s
+                    break
+        else:
+            title = "New Chat"
+            if self.focused_file is not None:
+                title = f"{os.path.basename(self.focused_file.file_path)}"
+            elif self.index.resolved_course:
+                title = f"{self.index.resolved_course} Study"
+            self.active_session_id = self.store.create_session(
+                title=title,
+                course=want_course,
+                focus_file=want_file,
+                model=self.model,
+            )
+
+        self.last_sources: List[Dict[str, Any]] = []
+        self.last_web: List[Dict[str, str]] = []
+        self._load_last_sources_from_active()
+
+        # Streaming state (background worker -> queue)
+        self.ollama_session: Optional[Any] = None
+        self.streaming = False
+        self.cancel_stream = threading.Event()
+        self.stream_buf = ""
+        self.stream_status = ""
+        self.stream_q: queue.Queue = queue.Queue()
+        self.spinner_idx = 0
+        self.pending_initial_prompt = initial_prompt.strip()
+
+        self._init_curses()
+
+    def _init_curses(self) -> None:
+        curses.curs_set(0)
+        self.stdscr.keypad(True)
+        self.stdscr.timeout(-1)  # Zero-polling idle
+        ui.enable_mouse()
+        self.theme_name = ui.init_theme(self.theme_name)
+
+    def _get_backend_label(self) -> str:
+        now = time.monotonic()
+        # Cache the probe for a minute: a 4 s cadence kept hammering the backend
+        # from draw() and made the TUI feel sluggish on cold start.
+        if self._backend_cache[1] and (now - self._backend_cache[0]) < 60.0:
+            return self._backend_cache[1]
+        if ui.no_probe_enabled():
+            return self._backend_cache[1]
+        try:
+            st = va.backend_status(cfg=self.config_env, model=self.model, backend=self.backend)
+            lbl = str(st.get("label") or "")
+        except Exception:
+            lbl = f"[{self.backend}]"
+        self._backend_cache = (now, lbl)
+        return lbl
+
+    def _sync_context_from_session(self, sess: Dict[str, Any]) -> None:
+        c = (sess.get("course") or "").strip() or None
+        if c != self.index.resolved_course:
+            new_idx = va.VaultIndex(vault_dir=self.vault_dir, concepts_dir=self.concepts_dir, course=c)
+            try:
+                new_idx.build()
+                self.index = new_idx
+            except ValueError:
+                pass
+        ff_path = (sess.get("focus_file") or "").strip()
+        if ff_path and os.path.isfile(ff_path):
+            try:
+                self.focused_file = va.load_focused_file(ff_path, self.index)
+            except Exception:
+                self.focused_file = None
+        else:
+            self.focused_file = None
+        if sess.get("model"):
+            self.model = sess["model"]
+        self.progress = (
+            va.load_course_progress(self.index.resolved_course, self.db_path)
+            if self.index.resolved_course
+            else {"completed_tasks": [], "upcoming_tasks": [], "completed_slugs": []}
+        )
+
+    def _load_last_sources_from_active(self) -> None:
+        msgs = self.store.get_messages(self.active_session_id)
+        for m in reversed(msgs):
+            if m["role"] == "assistant":
+                self.last_sources = m.get("sources") or []
+                self.last_web = m.get("web") or []
+                return
+        self.last_sources = []
+        self.last_web = []
+
+    def _safe_addnstr(self, y: int, x: int, text: str, max_len: int, attr_value: int = 0) -> None:
+        ui.safe_addnstr(self.stdscr, y, x, text, max_len, attr_value)
+
+    def _render_spans(self, y: int, x0: int, max_w: int, spans: Sequence[Tuple[str, str]]) -> None:
+        ui.render_spans(self.stdscr, y, x0, max_w, spans, surface="base")
+
+    def _build_chat_canvas(self, width: int) -> List[Tuple[str, List[Tuple[str, str]]]]:
+        msgs = self.store.get_messages(self.active_session_id)
+        inner_w = max(18, width - 3)
+        lines: List[Tuple[str, List[Tuple[str, str]]]] = []
+
+        if not msgs and not self.streaming:
+            scope = self.index.resolved_course or "All Vault"
+            lines.append(("empty", [(f"  Welcome to Vault AI ({scope})", "h2")]))
+            lines.append(("empty", [("  ─────────────────────────────────────────", "rule")]))
+            lines.append(("empty", [("  • Press ", "normal"), ("i", "cite"), (" to ask a question about your notes & transcripts", "normal")]))
+            lines.append(("empty", [("  • Press ", "normal"), ("f", "cite"), (" to focus a full transcript, then ", "normal"), ("S", "cite"), (" to summarize", "normal")]))
+            lines.append(("empty", [("  • Press ", "normal"), ("w", "cite"), (" to toggle Wikipedia/DDG lookup  • ", "normal"), ("Q", "cite"), (" for Active-Recall Quiz", "normal")]))
+            lines.append(("empty", [("  • Press ", "normal"), ("Space", "cite"), (" or ", "normal"), ("?", "cite"), (" for the Which-Key command drawer", "normal")]))
+            return lines
+
+        for m in msgs:
+            is_user = m["role"] == "user"
+            ts = datetime.datetime.fromtimestamp(int(m["created_at"])).strftime("%H:%M")
+            rail_style = "h2" if is_user else "cite"
+            if is_user:
+                hdr_spans = [("┃ ", "h2"), (f"▶ You  ", "h2"), (ts, "dim")]
+            else:
+                mdl = m.get("model") or self.model
+                hdr_spans = [("┃ ", "bullet"), (f"◆ AI · {mdl}  ", "h1"), (ts, "dim")]
+            lines.append(("msg_hdr", hdr_spans))
+
+            rendered = render_markdown_lines(m["content"], inner_w)
+            for _plain, spans in rendered:
+                lines.append(("msg_body", [("┃ ", "h2" if is_user else "dim")] + spans))
+
+            srcs = m.get("sources") or []
+            if srcs:
+                chip_spans: List[Tuple[str, str]] = [("┃ ", "dim"), ("Sources: ", "dim")]
+                for idx, s in enumerate(srcs[:4], 1):
+                    short_f = os.path.basename(s.get("rel_path", "")) or s.get("citation", "")
+                    chip_spans.append((f"[{idx}] {short_f}  ", "cite"))
+                lines.append(("msg_src", chip_spans))
+
+            webs = m.get("web") or []
+            if webs:
+                w_spans: List[Tuple[str, str]] = [("┃ ", "dim"), ("Web: ", "dim")]
+                for idx, w in enumerate(webs[:3], 1):
+                    w_spans.append((f"[W{idx}] {w.get('title', '')[:28]}  ", "quote"))
+                lines.append(("msg_web", w_spans))
+
+            lines.append(("spacer", [("", "normal")]))
+
+        if self.streaming:
+            spin_ch = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[self.spinner_idx % 10]
+            lines.append(("msg_hdr", [("┃ ", "bullet"), (f"◆ AI · {self.model}  ", "h1"), (f"{spin_ch} {self.stream_status}", "code")]))
+            if self.stream_buf:
+                for _plain, spans in render_markdown_lines(self.stream_buf, inner_w):
+                    lines.append(("msg_body", [("┃ ", "dim")] + spans))
+            else:
+                lines.append(("msg_body", [("┃ ", "dim"), ("Thinking…", "dim")]))
+
+        return lines
+
+    def _build_inspector_lines(self, width: int) -> List[Tuple[str, int, Any]]:
+        w = max(16, width - 1)
+        out: List[Tuple[str, int, Any]] = []
+
+        scope = self.index.resolved_course or "All Vault"
+        out.append((f" Scope: {scope}", curses.color_pair(ui.CP_ACCENT) | curses.A_BOLD, None))
+        out.append((f" Indexed: {len(self.index.files)} files / {len(self.index.chunks)} chunks", curses.color_pair(ui.CP_MUTED), None))
+
+        if self.focused_file is not None:
+            out.append(("", 0, None))
+            out.append((" Focused File", curses.color_pair(ui.CP_SUCCESS) | curses.A_BOLD, None))
+            for seg in textwrap.wrap(self.focused_file.rel_path, width=w - 1):
+                out.append((f"  {seg}", curses.color_pair(ui.CP_ACCENT), (self.focused_file.file_path, 1)))
+            out.append((f"  {self.focused_file.word_count:,} words · {len(self.focused_file.chunks)} chunks", curses.color_pair(ui.CP_MUTED), None))
+            cached = va.read_cached_summary(self.focused_file.file_path)
+            if cached and cached[2]:
+                out.append(("  ✓ Cached summary ready", curses.color_pair(ui.CP_SUCCESS), (cached[0], 1)))
+            else:
+                out.append(("  ○ No cached summary (S)", curses.color_pair(ui.CP_WARN), None))
+
+        out.append(("", 0, None))
+        out.append((f" Sources ({len(self.last_sources)})", curses.color_pair(ui.CP_WARN) | curses.A_BOLD, None))
+        vault_root = os.path.dirname(self.vault_dir) if os.path.basename(self.vault_dir) == "Classes" else self.vault_dir
+        if self.last_sources:
+            for idx, s in enumerate(self.last_sources, 1):
+                cit = s.get("citation") or s.get("rel_path") or ""
+                fp = s.get("file_path") or ""
+                if not fp and s.get("rel_path"):
+                    cand = s["rel_path"] if os.path.isabs(s["rel_path"]) else os.path.join(vault_root, s["rel_path"])
+                    if os.path.isfile(cand):
+                        fp = cand
+                target = (fp, int(s.get("start_line") or 1)) if fp else None
+                for seg in textwrap.wrap(f"[{idx}] {cit}", width=w - 2):
+                    out.append((f"  {seg}", curses.color_pair(ui.CP_ACCENT), target))
+        else:
+            out.append(("  (none yet)", curses.color_pair(ui.CP_MUTED), None))
+
+        if self.last_web:
+            out.append(("", 0, None))
+            out.append((f" Web ({len(self.last_web)})", curses.color_pair(ui.CP_WARN) | curses.A_BOLD, None))
+            for idx, wb in enumerate(self.last_web, 1):
+                for seg in textwrap.wrap(f"[W{idx}] {wb.get('title', '')}", width=w - 2):
+                    out.append((f"  {seg}", curses.color_pair(ui.CP_ACCENT), None))
+
+        if self.index.resolved_course:
+            comp = self.progress.get("completed_tasks") or []
+            up = self.progress.get("upcoming_tasks") or []
+            out.append(("", 0, None))
+            out.append((f" Progress ({self.index.resolved_course})", curses.color_pair(ui.CP_WARN) | curses.A_BOLD, None))
+            out.append((f"  Done: {len(comp)}  |  Open: {len(up)}", curses.A_NORMAL, None))
+            for t in up[:4]:
+                lbl = f"  [ ] {t['title']}" + (f" ({t['due']})" if t.get("due") else "")
+                out.append((lbl[:w], curses.color_pair(ui.CP_MUTED), None))
+
+        return out
+
+    def _layout_widths(self, w: int) -> Tuple[int, int, int]:
+        left_w = max(20, min(28, w // 5)) if self.show_left else 0
+        can_show_right = self.show_right and (w >= 92 or (not self.show_left and w >= 68))
+        right_w = max(22, min(34, w // 4)) if can_show_right else 0
+        mid_w = max(24, w - left_w - right_w - (1 if left_w else 0) - (1 if right_w else 0))
+        return left_w, mid_w, right_w
+
+    def _visible_panes(self, w: int) -> List[int]:
+        left_w, _mid_w, right_w = self._layout_widths(w)
+        return ([0] if left_w else []) + [1] + ([2] if right_w else [])
+
+    def draw(self) -> None:
+        self.stdscr.erase()
+        self.hits.clear()
+        self._pane_bounds.clear()
+        h, w = self.stdscr.getmaxyx()
+        if h < 10 or w < 56:
+            self._safe_addnstr(0, 0, "Terminal too small for Vault AI (min 56x10)", w - 1)
+            self.stdscr.refresh()
+            return
+
+        vis_panes = self._visible_panes(w)
+        if self.pane not in vis_panes:
+            self.pane = 1
+
+        scope = self.index.resolved_course or "All Vault"
+        focus_badge = f" │ Focus: {os.path.basename(self.focused_file.file_path)}" if self.focused_file else ""
+        web_badge = " │ Web:ON" if self.web_enabled else ""
+        think_badge = f" │ think:{self.thinking_mode}"
+        be_lbl = self._get_backend_label()
+        be_str = f" {be_lbl}" if be_lbl else ""
+        hdr = f" VAULT AI · {scope}{focus_badge} · {self.model}{think_badge}{web_badge}"
+        ui.safe_addnstr(self.stdscr, 0, 0, " " * max(0, w - 1), max(0, w - 1), ui.special("header"))
+        ui.safe_addnstr(self.stdscr, 0, 0, hdr, max(0, w - 1), ui.special("header", bold=True))
+        if be_str and len(be_str) + 2 < w:
+            ui.safe_addnstr(self.stdscr, 0, max(0, w - len(be_str) - 1), be_str,
+                            len(be_str), ui.special("header_accent"))
+
+        left_w, mid_w, right_w = self._layout_widths(w)
+
+        body_top = 1
+        list_top = 2
+        list_h = max(1, h - 4)
+        mid_x = left_w + 1 if left_w else 0
+        right_x = mid_x + mid_w + 1 if right_w else w
+
+        sidebar_attr = ui.attr("text", "panel")
+        sidebar_sel_attr = ui.special("sel_focus", bold=True)
+        inactive_sel_attr = ui.special("sel_idle", bold=True)
+
+        # Left sidebar surface fill
+        if left_w:
+            for y in range(body_top, h - 2):
+                self._safe_addnstr(y, 0, " " * left_w, left_w, sidebar_attr)
+
+        # Pane headers
+        if left_w:
+            t0 = " Saved Chats" + (f" /{self.chat_filter}" if self.chat_filter else "")
+            a0 = ui.special("tab_active", bold=True) if self.pane == 0 else ui.attr("muted", "panel")
+            self._safe_addnstr(1, 0, t0.ljust(left_w), left_w, a0)
+            self.hits.add(1, 0, 1, left_w, "focus_pane", 0)
+            self._pane_bounds[0] = (list_top, 0, list_h, left_w)
+            for y in range(body_top, h - 2):
+                self._safe_addnstr(y, left_w, "│", 1, ui.attr("muted", "base"))
+
+        sess_obj = self.store.get_session(self.active_session_id)
+        chat_title = sess_obj["title"] if sess_obj else "Chat"
+        t1 = f" {chat_title}"
+        a1 = ui.special("tab_active", bold=True) if self.pane == 1 else ui.attr("muted", "base")
+        self._safe_addnstr(1, mid_x, t1.ljust(mid_w), mid_w, a1)
+        self.hits.add(1, mid_x, 1, mid_w, "focus_pane", 1)
+        self._pane_bounds[1] = (list_top, mid_x, list_h, mid_w)
+
+        if right_w:
+            t2 = " Context & Sources"
+            a2 = ui.special("tab_active", bold=True) if self.pane == 2 else ui.attr("muted", "base")
+            self._safe_addnstr(1, right_x, t2.ljust(right_w), right_w, a2)
+            self.hits.add(1, right_x, 1, right_w, "focus_pane", 2)
+            self._pane_bounds[2] = (list_top, right_x, list_h, right_w)
+            for y in range(body_top, h - 2):
+                self._safe_addnstr(y, mid_x + mid_w, "│", 1, ui.attr("muted", "base"))
+
+        # Left Pane: Saved Chats
+        if left_w:
+            sessions = self.store.list_sessions(self.chat_filter)
+            if sessions:
+                self.chat_idx = max(0, min(self.chat_idx, len(sessions) - 1))
+                if self.chat_idx < self.chat_scroll:
+                    self.chat_scroll = self.chat_idx
+                elif self.chat_idx >= self.chat_scroll + list_h:
+                    self.chat_scroll = self.chat_idx - list_h + 1
+                for ri in range(list_h):
+                    idx = self.chat_scroll + ri
+                    if idx >= len(sessions):
+                        break
+                    s = sessions[idx]
+                    pin = "★ " if s["pinned"] else ""
+                    c_tag = f"[{s['course']}] " if s.get("course") else ""
+                    cnt = f" ({s['msg_count']})"
+                    avail = max(4, left_w - len(pin) - len(c_tag) - len(cnt) - 2)
+                    ttl = s["title"]
+                    if len(ttl) > avail:
+                        ttl = ttl[: avail - 1] + "…"
+                    row_txt = f" {pin}{c_tag}{ttl}{cnt}"
+                    is_active = int(s["id"]) == self.active_session_id
+                    is_sel = idx == self.chat_idx
+                    if is_sel and self.pane == 0:
+                        attr = sidebar_sel_attr
+                    elif is_active:
+                        attr = inactive_sel_attr
+                    elif is_sel:
+                        attr = ui.special("sel_idle")
+                    else:
+                        attr = sidebar_attr
+                    ry = list_top + ri
+                    self._safe_addnstr(ry, 0, row_txt.ljust(left_w), left_w, attr)
+                    self.hits.add(ry, 0, 1, left_w, "select_chat", idx)
+            else:
+                self._safe_addnstr(list_top, 1, "(no saved chats)", left_w - 1, sidebar_attr)
+
+        # Center Pane: Chat Canvas (above the dedicated composer)
+        comp_h = 3
+        comp_y = h - 2 - comp_h
+        mid_list_h = max(1, list_h - comp_h)
+        canvas = self._build_chat_canvas(mid_w)
+        max_msg_scroll = max(0, len(canvas) - mid_list_h)
+        if self.auto_follow:
+            self.msg_scroll = max_msg_scroll
+        else:
+            self.msg_scroll = max(0, min(self.msg_scroll, max_msg_scroll))
+
+        for ri in range(mid_list_h):
+            ci = self.msg_scroll + ri
+            if ci >= len(canvas):
+                break
+            _kind, spans = canvas[ci]
+            self._render_spans(list_top + ri, mid_x + 1, mid_w - 1, spans)
+
+        self._draw_composer(comp_y, mid_x, comp_h, mid_w)
+
+        # Right Pane: Context & Sources Inspector
+        if right_w:
+            insp = self._build_inspector_lines(right_w)
+            max_isp = max(0, len(insp) - list_h)
+            self.insp_scroll = max(0, min(self.insp_scroll, max_isp))
+            for ri in range(list_h):
+                ii = self.insp_scroll + ri
+                if ii >= len(insp):
+                    break
+                txt, attr, src_target = insp[ii]
+                ry = list_top + ri
+                self._safe_addnstr(ry, right_x + 1, txt, right_w - 1, attr)
+                if src_target is not None:
+                    self.hits.add(ry, right_x + 1, 1, right_w - 1, "open_insp_source", src_target)
+
+        # Bottom hint + status
+        st_lbl = self.stream_status if self.streaming else self.status_msg
+        vis = self._visible_panes(w)
+        if self.filtering:
+            status = f" Filter chats: /{self.chat_filter}"
+        elif self.composing:
+            status = " Ask  ·  Enter:Send   Esc:Close   ↑/↓:History"
+        else:
+            mode_lbl = ui.OPEN_MODE_LABELS.get(self.open_mode, "Tiled")
+            status = f" {st_lbl}  ·  theme:{self.theme_name}  ·  Enter opens {mode_lbl}"
+        ui.draw_bottom_bars(
+            self.stdscr, HINT_ACTIONS, status, active_input=self.filtering,
+            right_status=f"panes {'·'.join(str(p + 1) for p in vis)}",
+        )
+        if self.composing and not self.filtering:
+            curses.curs_set(1)
+            try:
+                self.stdscr.move(*self._composer_cursor_xy)
+            except curses.error:
+                pass
+        elif self.filtering:
+            curses.curs_set(1)
+            line = f" Filter chats: /{self.chat_filter}"
+            try:
+                self.stdscr.move(h - 1, min(w - 2, len(line)))
+            except curses.error:
+                pass
+
+        self.stdscr.refresh()
+
+    def _restore_timeout(self) -> None:
+        self.stdscr.timeout(50 if self.streaming else -1)
+
+    def _read_key(self) -> Any:
+        """Read one key/mouse event through the shared escape-safe reader."""
+        return ui.read_key(self.stdscr, restore_timeout=self._restore_timeout)
+
+    def prompt_input(self, label: str, initial: str = "") -> Optional[str]:
+        return ui.prompt_input(self.stdscr, label, initial=initial)
+
+    def _pick_from_list(
+        self,
+        title: str,
+        options: Sequence[Tuple[str, Any]],
+        hotkeys: Optional[Dict[str, Any]] = None,
+    ) -> Any:
+        return ui.picker_loop(self.stdscr, title, options, hotkeys=hotkeys, draw_bg=self.draw)
+
+    def _open_which_key(self) -> None:
+        groups = tuple((name, items) for name, _color, items in WHICH_KEY_GROUPS)
+        ui.which_key_loop(
+            self.stdscr,
+            groups,
+            "Which-Key · Vault AI",
+            draw_bg=self.draw,
+            dispatch=self._dispatch_action,
+            footer="Key:Run now   ↑/↓:Move   Enter:Run selected   Esc/Space:Close",
+        )
+
+    def _open_theme_picker(self) -> None:
+        def _save(name: str) -> None:
+            self.theme_name = name
+            self.ui_prefs["theme"] = name
+            ui.save_ui_prefs(self.ui_prefs)
+            self.status_msg = f"Theme saved: {ui.THEME_LABELS.get(name, name)}"
+
+        orig = self.theme_name
+        chosen = ui.theme_picker_loop(self.stdscr, self.draw, _save, current=orig)
+        if chosen is None:
+            self.theme_name = ui.init_theme(orig)
+            self.status_msg = "Theme reverted."
+        else:
+            self.theme_name = chosen
+
+    def _open_settings(self) -> None:
+        def _save(state: Dict[str, Any]) -> None:
+            self.ui_prefs.update(state)
+            self.theme_name = ui.init_theme(str(state.get("theme") or self.theme_name))
+            mode = str(state.get("open_mode") or self.open_mode)
+            self.open_mode = mode if mode in ui.OPEN_MODES else self.open_mode
+            new_model = str(state.get("ai_model") or "").strip()
+            if new_model and new_model != self.model:
+                self.model = new_model
+                self._close_ollama()
+                self._backend_cache = (0.0, "")
+                self.store.update_session_context(self.active_session_id, model=self.model)
+            ui.save_ui_prefs(self.ui_prefs)
+            ui.sync_config_env(state, self.config_path)
+            self.status_msg = "Settings saved."
+
+        ui.settings_loop(
+            self.stdscr,
+            self.ui_prefs,
+            draw_bg=self.draw,
+            on_save=_save,
+            title="Settings · Vault AI",
+        )
+
+    def _toggle_thinking_mode(self) -> None:
+        self.thinking_mode = "off" if self.thinking_mode == "on" else "on"
+        self.ui_prefs["thinking"] = self.thinking_mode
+        ui.save_ui_prefs(self.ui_prefs)
+        self.status_msg = f"Thinking mode: {self.thinking_mode}"
+
+    def _ensure_ollama(self) -> Any:
+        if self.ollama_session is None:
+            rt = dict(self.runtime)
+            rt["backend"] = self.backend
+            rt["model"] = self.model
+            rt["keep_alive"] = self.keep_alive
+            sess = va.create_session(rt)
+            sess.__enter__()
+            self.ollama_session = sess
+            self._backend_cache = (0.0, "")
+        return self.ollama_session
+
+    def _close_ollama(self) -> None:
+        if self.ollama_session is not None:
+            try:
+                self.ollama_session.unload_model(self.model)
+            except Exception:
+                pass
+            try:
+                self.ollama_session.close()
+            except Exception:
+                pass
+            self.ollama_session = None
+
+    def _start_inference(self, prompt_text: str, use_web: Optional[bool] = None, force_summary: bool = False) -> None:
+        if self.streaming:
+            self.status_msg = "Wait for current response to finish…"
+            return
+        q = (prompt_text or "").strip()
+        if not q:
+            return
+
+        web_flag = self.web_enabled if use_web is None else use_web
+        self.store.add_message(self.active_session_id, "user", q)
+        self.auto_follow = True
+
+        self.cancel_stream.clear()
+        self.streaming = True
+        self.stream_buf = ""
+        self.stream_status = "Preparing context…"
+        self.stdscr.timeout(50)  # Poll queue ONLY while streaming
+
+        history = [
+            {"role": m["role"], "content": m["content"]}
+            for m in self.store.get_messages(self.active_session_id)[:-1][-8:]
+        ]
+        sess_id = self.active_session_id
+        cur_model = self.model
+        cur_focused = self.focused_file
+        cur_index = self.index
+        cur_progress = self.progress
+        cur_backend = self.backend
+        enable_think = va.resolve_thinking_flag(self.thinking_mode, is_quiz=False)
+
+        def worker() -> None:
+            try:
+                turn_focused = cur_focused
+                turn_pool = None
+                if turn_focused is None:
+                    matched = va.detect_referenced_files(q, cur_index)
+                    if len(matched) == 1:
+                        try:
+                            turn_focused = va.load_focused_file(matched[0].file_path, cur_index)
+                        except Exception:
+                            turn_focused = None
+                    elif len(matched) > 1:
+                        mpaths = {m.file_path for m in matched}
+                        turn_pool = [ch for ch in cur_index.chunks if ch.file_path in mpaths]
+
+                summary_mode = force_summary or va.is_summary_intent(q)
+                if (
+                    turn_focused is not None
+                    and not turn_focused.file_path.lower().endswith("-summary.md")
+                    and summary_mode
+                    and not web_flag
+                ):
+                    cached = va.read_cached_summary(turn_focused.file_path)
+                    if cached and cached[2]:
+                        sp, body, _ = cached
+                        src_list = [{
+                            "citation": f"{turn_focused.rel_path} (cached summary)",
+                            "rel_path": turn_focused.rel_path,
+                            "file_path": sp,
+                            "start_line": 1,
+                        }]
+                        self.stream_q.put(("done", sess_id, body, src_list, [], cur_model, "Cached summary hit (0 GPU)"))
+                        return
+
+                status_note = f"Loading {cur_backend} ({cur_model})…"
+                if cur_backend == "mlx" and not va.is_hf_model_cached(cur_model):
+                    status_note = f"[mlx: downloading model...] {cur_model}"
+                self.stream_q.put(("status", status_note))
+                osess = self._ensure_ollama()
+                if not osess.has_model(cur_model):
+                    raise RuntimeError(f"Model '{cur_model}' not installed.")
+
+                wres: List[Dict[str, str]] = []
+                if web_flag:
+                    self.stream_q.put(("status", "Searching Wikipedia / DDG…"))
+                    wres = va.web_lookup(q)
+
+                if (
+                    turn_focused is not None
+                    and turn_focused.word_count > va.MAP_REDUCE_WORD_THRESHOLD
+                    and (summary_mode or turn_focused.word_count > 6000)
+                ):
+                    self.stream_q.put(("status", f"Map-Reduce on {os.path.basename(turn_focused.file_path)}…"))
+                    sections = va.split_text_for_map_reduce(turn_focused.text) or [turn_focused.text]
+                    extracts: List[str] = []
+                    file_hdr = f"[File: {turn_focused.rel_path} | Course: {cur_index.resolved_course or 'Vault'}]"
+                    for si, sec in enumerate(sections, 1):
+                        if self.cancel_stream.is_set():
+                            self.stream_q.put(("error", "Generation cancelled."))
+                            return
+                        self.stream_q.put(("status", f"Map {si}/{len(sections)} ({os.path.basename(turn_focused.file_path)})…"))
+                        map_msgs = [
+                            {
+                                "role": "system",
+                                "content": (
+                                    "You are extracting factual study notes from ONE chronological section.\n"
+                                    f"{va.GROUNDED_RULES}\n"
+                                    "Extract 4 to 7 concise, dense bullets covering ALL distinct ideas, names, critiques, and examples."
+                                ),
+                            },
+                            {"role": "user", "content": f"{file_hdr} (Section {si}/{len(sections)})\n\n{sec}"},
+                        ]
+                        ext = osess.chat_stream(
+                            map_msgs,
+                            model=cur_model,
+                            temperature=0.1,
+                            print_tokens=False,
+                            num_ctx=4096,
+                            num_predict=360,
+                            enable_thinking=False,
+                        )
+                        if ext:
+                            extracts.append(f"### Section {si}/{len(sections)}\n{ext}")
+
+                    combined = "\n\n".join(extracts) if extracts else turn_focused.text
+                    reduce_parts = [f"{file_hdr} (Words: {turn_focused.word_count:,})\n\nChronological Section Extracts:\n{combined}"]
+                    if wres:
+                        reduce_parts.append(f"Web Context:\n{va.format_web_block(wres)}")
+                    reduce_parts.append(f"User Request: {q}")
+                    msgs = [
+                        {
+                            "role": "system",
+                            "content": (
+                                f"Synthesize a well-structured answer from chronological section extracts of {turn_focused.rel_path}.\n"
+                                f"{va.GROUNDED_RULES}\n"
+                                "Represent EVERY section equally from start to finish."
+                            ),
+                        },
+                        {"role": "user", "content": "\n\n".join(reduce_parts)},
+                    ]
+                    src_list = [{
+                        "citation": f"{turn_focused.rel_path} ({turn_focused.word_count:,} words, map-reduce)",
+                        "rel_path": turn_focused.rel_path,
+                        "file_path": turn_focused.file_path,
+                        "start_line": 1,
+                    }]
+                else:
+                    hits = []
+                    src_list = []
+                    if turn_focused is not None:
+                        src_list = [{
+                            "citation": f"{turn_focused.rel_path} ({turn_focused.word_count:,} words)",
+                            "rel_path": turn_focused.rel_path,
+                            "file_path": turn_focused.file_path,
+                            "start_line": 1,
+                        }]
+                    else:
+                        self.stream_q.put(("status", "Retrieving vault context…"))
+                        hits = cur_index.retrieve_hybrid(
+                            q,
+                            session=osess,
+                            embed_model=self.embed_model,
+                            cache_path=self.embed_cache,
+                            top_k=6,
+                            max_chars=6500,
+                            chunks_override=turn_pool,
+                        )
+                        src_list = [
+                            {
+                                "citation": ch.citation,
+                                "rel_path": ch.rel_path,
+                                "file_path": ch.file_path,
+                                "start_line": ch.start_line,
+                            }
+                            for _sc, ch in hits
+                        ]
+
+                    progress_blk = ""
+                    if cur_index.resolved_course and va.PROGRESS_QUERY_RE.search(q):
+                        progress_blk = va.format_course_progress_block(cur_index.resolved_course, cur_progress)
+
+                    msgs = va.build_rag_messages(
+                        q,
+                        hits,
+                        history,
+                        cur_index.resolved_course,
+                        focused_file=turn_focused,
+                        web_results=wres,
+                        progress_block=progress_blk,
+                    )
+
+                self.stream_q.put(("sources", src_list, wres))
+                self.stream_q.put(("status", f"Streaming {cur_model}…"))
+
+                full_ans = osess.chat_stream(
+                    msgs,
+                    model=cur_model,
+                    temperature=0.1,
+                    print_tokens=False,
+                    num_ctx=va.compute_optimal_num_ctx(msgs, min_ctx=2048, max_ctx=32768),
+                    enable_thinking=enable_think,
+                    on_token=lambda tok: self.stream_q.put(("token", tok)),
+                    stop_check=self.cancel_stream.is_set,
+                )
+                cancelled = self.cancel_stream.is_set()
+                if cancelled:
+                    full_ans = (full_ans + "\n\n*(cancelled)*").strip() if full_ans else "*(cancelled)*"
+                    self.stream_q.put(("done", sess_id, full_ans, src_list, wres, cur_model, "Stream cancelled."))
+                    return
+                if (
+                    turn_focused is not None
+                    and not turn_focused.file_path.lower().endswith("-summary.md")
+                    and summary_mode
+                    and full_ans
+                ):
+                    try:
+                        va.write_cached_summary(turn_focused.file_path, full_ans, cur_index.resolved_course or "Vault", cur_model)
+                    except Exception:
+                        pass
+                self.stream_q.put(("done", sess_id, full_ans, src_list, wres, cur_model, "Ready"))
+            except Exception as exc:
+                self.stream_q.put(("error", str(exc)))
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+
+    def _drain_stream_queue(self) -> None:
+        while True:
+            try:
+                ev = self.stream_q.get_nowait()
+            except queue.Empty:
+                break
+            kind = ev[0]
+            if kind == "status":
+                self.stream_status = ev[1]
+            elif kind == "sources":
+                self.last_sources = ev[1]
+                self.last_web = ev[2]
+            elif kind == "token":
+                self.stream_buf += ev[1]
+            elif kind == "done":
+                _k, sid, full_ans, src_list, wres, mdl, note = ev
+                self.store.add_message(sid, "assistant", full_ans or "(empty response)", sources=src_list, web=wres, model=mdl)
+                if sid == self.active_session_id:
+                    self.last_sources = src_list
+                    self.last_web = wres
+                self.streaming = False
+                self.stream_buf = ""
+                self.stream_status = ""
+                self.status_msg = note
+                self.stdscr.timeout(-1)  # Back to 0% CPU idle
+            elif kind == "error":
+                self.streaming = False
+                self.stream_buf = ""
+                self.stream_status = ""
+                self.status_msg = f"Error: {ev[1]}"
+                self.stdscr.timeout(-1)
+
+    def _draw_composer(self, y: int, x: int, box_h: int, box_w: int) -> None:
+        """Always-visible Ask box at the bottom of the conversation pane."""
+        title = "Ask · Enter:Send · Esc:Close" if self.composing else "Ask"
+        ui.draw_box(self.stdscr, y, x, box_h, box_w, title, surface="overlay",
+                    border_role="accent" if self.composing else "muted")
+        inner = max(4, box_w - 2)
+        text = self.composer_text
+        if self.composing:
+            avail = max(1, inner - 3)
+            cur = max(0, min(self.composer_cursor, len(text)))
+            start = max(0, cur - avail + 1)
+            vis = text[start:start + avail]
+            self._safe_addnstr(y + 1, x + 1, ui.ellipsize(f"› {vis}", inner), inner,
+                               ui.attr("text", "overlay", bold=True))
+            cx = x + 3 + (cur - start)
+            self._composer_cursor_xy = (y + 1, min(x + box_w - 2, cx))
+        else:
+            if text.strip():
+                body = ui.ellipsize(f"› {text}", inner)
+                self._safe_addnstr(y + 1, x + 1, body, inner, ui.attr("muted", "overlay"))
+            else:
+                self._safe_addnstr(y + 1, x + 1, " › press i to ask, or Enter", inner,
+                                   ui.attr("muted", "overlay"))
+            self._composer_cursor_xy = (y + 1, x + 1)
+
+    def _focus_composer(self) -> None:
+        self.pane = 1
+        self.composing = True
+        self.composer_cursor = len(self.composer_text)
+        self.auto_follow = True
+
+    def _history_move(self, delta: int) -> None:
+        if not self.prompt_history:
+            return
+        self.hist_idx = max(0, min(len(self.prompt_history), self.hist_idx + delta))
+        self.composer_text = ("" if self.hist_idx >= len(self.prompt_history)
+                              else self.prompt_history[self.hist_idx])
+        self.composer_cursor = len(self.composer_text)
+
+    def _submit_composer(self) -> None:
+        text = self.composer_text.strip()
+        if not text:
+            self.composing = False
+            return
+        self.prompt_history.append(self.composer_text)
+        self.hist_idx = len(self.prompt_history)
+        self.composer_text = ""
+        self.composer_cursor = 0
+        self.composing = False
+        self._handle_submitted_text(text)
+
+    def _compose_and_send(self) -> None:
+        """Focus the persistent composer (i/a); Enter sends when text is buffered."""
+        self._focus_composer()
+
+    def _handle_submitted_text(self, text: str) -> None:
+        low = text.lower()
+        if low == "/help":
+            self._open_which_key()
+            return
+        if low == "/clear":
+            self.store.clear_messages(self.active_session_id)
+            self.last_sources = []
+            self.last_web = []
+            self.status_msg = "Cleared messages in current chat."
+            return
+        if low == "/unload":
+            self._close_ollama()
+            self.status_msg = "Unloaded AI model & freed RAM."
+            return
+        if low == "/think" or low.startswith("/think "):
+            arg = text[6:].strip().lower()
+            if arg in ("on", "off", "auto"):
+                self.thinking_mode = arg
+                self.ui_prefs["thinking"] = arg
+                ui.save_ui_prefs(self.ui_prefs)
+                self.status_msg = f"Thinking mode: {arg}"
+            else:
+                self._toggle_thinking_mode()
+            return
+        if low == "/export" or low.startswith("/export "):
+            arg = text[7:].strip()
+            self._export_active_chat(title_override=arg)
+            return
+        if low == "/append":
+            self._append_last_reply_to_doc()
+            return
+        if low == "/sum" or low.startswith("/sum "):
+            arg = text[4:].strip()
+            if arg:
+                rfp = va.resolve_file_arg(arg, self.index)
+                if rfp:
+                    self.focused_file = va.load_focused_file(rfp, self.index)
+                    self.store.update_session_context(self.active_session_id, focus_file=rfp)
+            self._summarize_action()
+            return
+        if low == "/file" or low.startswith("/file "):
+            arg = text[5:].strip()
+            if not arg:
+                self._pick_focus_file()
+            elif arg.lower() in ("off", "clear", "none"):
+                self.focused_file = None
+                self.store.update_session_context(self.active_session_id, focus_file="")
+                self.status_msg = "Exited full-file focus."
+            else:
+                rfp = va.resolve_file_arg(arg, self.index)
+                if rfp:
+                    self.focused_file = va.load_focused_file(rfp, self.index)
+                    self.store.update_session_context(self.active_session_id, focus_file=rfp)
+                    self.status_msg = f"Focused: {self.focused_file.rel_path}"
+                else:
+                    self.status_msg = f"File not found: {arg}"
+            return
+        if low.startswith("/web "):
+            self._start_inference(text[5:].strip(), use_web=True)
+            return
+        if low.startswith("/course"):
+            arg = text[7:].strip()
+            self._switch_course(None if (not arg or arg.lower() == "all") else arg)
+            return
+        if low.startswith("/model "):
+            self.model = text[7:].strip()
+            self.store.update_session_context(self.active_session_id, model=self.model)
+            self.status_msg = f"Model set: {self.model}"
+            return
+        self._start_inference(text)
+
+    def _switch_course(self, target: Optional[str] = None) -> None:
+        if target is None and target != "":
+            courses = va.VaultIndex.list_courses(self.vault_dir)
+            opts: List[Tuple[str, Any]] = [("All Vault (Classes + Concepts + Notes)", "__ALL__")]
+            opts.extend((c, c) for c in courses)
+            picked = self._pick_from_list("Switch Vault Scope", opts)
+            if not picked:
+                return
+            target = None if picked == "__ALL__" else picked
+
+        new_idx = va.VaultIndex(vault_dir=self.vault_dir, concepts_dir=self.concepts_dir, course=target)
+        try:
+            new_idx.build()
+        except ValueError as exc:
+            self.status_msg = str(exc)
+            return
+        self.index = new_idx
+        self.focused_file = None
+        self.progress = (
+            va.load_course_progress(self.index.resolved_course, self.db_path)
+            if self.index.resolved_course
+            else {"completed_tasks": [], "upcoming_tasks": [], "completed_slugs": []}
+        )
+        self.store.update_session_context(
+            self.active_session_id,
+            course=self.index.resolved_course or "",
+            focus_file="",
+        )
+        self.status_msg = f"Scope: {self.index.resolved_course or 'All Vault'} ({len(self.index.files)} files)"
+
+    def _pick_focus_file(self) -> None:
+        ordered = sorted(self.index.files, key=lambda f: (-f.mtime, f.rel_path))
+        opts: List[Tuple[str, Any]] = [("[Clear Full-File Focus (Use Hybrid RAG)]", "__CLEAR__")]
+        for f in ordered[:40]:
+            opts.append((f"[{f.category}] {f.rel_path}", f.file_path))
+        picked = self._pick_from_list("Focus Full Note / Transcript", opts)
+        if not picked:
+            return
+        if picked == "__CLEAR__":
+            self.focused_file = None
+            self.store.update_session_context(self.active_session_id, focus_file="")
+            self.status_msg = "Cleared file focus (Hybrid RAG active)."
+            return
+        try:
+            self.focused_file = va.load_focused_file(picked, self.index)
+            self.store.update_session_context(self.active_session_id, focus_file=self.focused_file.file_path)
+            self.status_msg = f"Focused: {self.focused_file.rel_path}"
+        except Exception as exc:
+            self.status_msg = f"Focus failed: {exc}"
+
+    def _pick_model(self) -> None:
+        """Searchable picker over cached HF/MLX models and Ollama tags."""
+        rows = ui.detect_ai_models()
+        if not rows:
+            rows = [
+                {"label": m, "value": m, "source": "fallback"}
+                for m in (
+                    "mlx-community/Qwen3.5-4B-4bit",
+                    "mlx-community/Qwen3-8B-4bit",
+                    "qwen2.5:7b",
+                    "qwen2.5:14b",
+                    "qwen2.5:32b",
+                )
+            ]
+        picked = ui.model_picker_loop(
+            self.stdscr, rows, draw_bg=self.draw, current=self.model,
+            title=f"Select {self.backend.upper()} Model",
+        )
+        if picked:
+            self.model = picked
+            self._close_ollama()
+            self._backend_cache = (0.0, "")
+            self.store.update_session_context(self.active_session_id, model=self.model)
+            self.status_msg = f"Model: {self.model}"
+
+    def _summarize_action(self) -> None:
+        if self.focused_file is None:
+            ordered = sorted(self.index.files, key=lambda f: (-f.mtime, f.rel_path))
+            pref = [f for f in ordered if f.category in ("transcript", "note", "concept")]
+            pick_f = (pref or ordered)[0] if ordered else None
+            if not pick_f:
+                self.status_msg = "No file found to summarize."
+                return
+            self.focused_file = va.load_focused_file(pick_f.file_path, self.index)
+            self.store.update_session_context(self.active_session_id, focus_file=self.focused_file.file_path)
+        self._start_inference(
+            f"Summarize the main points of {os.path.basename(self.focused_file.file_path)}",
+            use_web=False,
+            force_summary=True,
+        )
+
+    def _copy_last_reply(self) -> None:
+        msgs = self.store.get_messages(self.active_session_id)
+        for m in reversed(msgs):
+            if m["role"] == "assistant":
+                try:
+                    subprocess.run(["/usr/bin/pbcopy"], input=m["content"], text=True, check=True)
+                    self.status_msg = "Copied last AI response to clipboard."
+                except Exception as exc:
+                    self.status_msg = f"Clipboard copy failed: {exc}"
+                return
+        self.status_msg = "No AI response to copy."
+
+    def _vault_root(self) -> str:
+        return os.path.dirname(self.vault_dir) if os.path.basename(self.vault_dir) == "Classes" else self.vault_dir
+
+    def _wiki_link_for(self, filepath: str) -> str:
+        """Build an Obsidian wikilink target relative to course folder or vault root."""
+        sess = self.store.get_session(self.active_session_id)
+        course = (sess.get("course") if sess else "") or (self.index.resolved_course or "")
+        course_dir = os.path.join(os.path.expanduser(self.vault_dir), course) if course else self._vault_root()
+        try:
+            rel = os.path.relpath(os.path.abspath(filepath), os.path.abspath(course_dir))
+            if rel.startswith(".."):
+                rel = os.path.relpath(os.path.abspath(filepath), os.path.abspath(self._vault_root()))
+        except ValueError:
+            rel = os.path.basename(filepath)
+        rel_no_ext = os.path.splitext(rel)[0].replace("\\", "/")
+        return f"[[{rel_no_ext}]]"
+
+    def _append_under_section(self, target_fp: str, heading: str, block: str) -> bool:
+        """Insert under `heading` inside the section body (shared, idempotent)."""
+        return ui.append_under_section(target_fp, heading, block, unique_key=block.strip()[:120])
+
+    def _export_active_chat(self, title_override: str = "") -> None:
+        try:
+            link_target = ""
+            doc_wiki = ""
+            only_turn = False
+            if self.focused_file is not None and os.path.isfile(self.focused_file.file_path):
+                doc_name = os.path.basename(self.focused_file.file_path)
+                choice = self._pick_from_list(
+                    "Save AI Chat to Course AI/ Folder",
+                    [
+                        (f"[l] Save to AI/ & Link <-> {doc_name}", "link"),
+                        ("[s] Save to AI/ Only", "save"),
+                        ("[t] Save This Turn Only to AI/", "turn"),
+                    ],
+                    hotkeys={"l": 0, "s": 1, "t": 2},
+                )
+            else:
+                choice = self._pick_from_list(
+                    "Save AI Chat to Course AI/ Folder",
+                    [
+                        ("[s] Save Full Chat to AI/", "save"),
+                        ("[t] Save This Turn Only to AI/", "turn"),
+                    ],
+                    hotkeys={"s": 0, "t": 1},
+                )
+            if not choice:
+                return
+            if choice == "link":
+                link_target = self.focused_file.file_path
+                doc_wiki = self._wiki_link_for(link_target)
+            elif choice == "turn":
+                only_turn = True
+
+            out_path = self.store.export_session_markdown(
+                self.active_session_id,
+                self.vault_dir,
+                self.concepts_dir,
+                title_override=title_override,
+                source_doc_link=doc_wiki,
+                only_last_turn=only_turn,
+            )
+            if link_target:
+                ai_wiki = self._wiki_link_for(out_path)
+                self._append_under_section(link_target, "## Linked AI Chats", f"- {ai_wiki}")
+                self.status_msg = f"Saved AI/{os.path.basename(out_path)} <-> {os.path.basename(link_target)}"
+            else:
+                self.status_msg = f"Saved to AI/{os.path.basename(out_path)}"
+        except Exception as exc:
+            self.status_msg = f"Export failed: {exc}"
+
+    def _append_last_reply_to_doc(self) -> None:
+        msgs = self.store.get_messages(self.active_session_id)
+        last_reply = ""
+        for m in reversed(msgs):
+            if m["role"] == "assistant" and m["content"].strip():
+                last_reply = m["content"].strip()
+                break
+        if not last_reply:
+            self.status_msg = "No AI reply to append yet."
+            return
+
+        target_fp = ""
+        if self.focused_file is not None and os.path.isfile(self.focused_file.file_path):
+            mode = self._pick_from_list(
+                "Append Last AI Reply to Document",
+                [
+                    (f"[f] Focused: {self.focused_file.rel_path}", "focused"),
+                    ("[c] Pick another Markdown doc...", "pick"),
+                ],
+                hotkeys={"f": 0, "c": 1},
+            )
+            if not mode:
+                return
+            if mode == "focused":
+                target_fp = self.focused_file.file_path
+
+        if not target_fp:
+            md_files = sorted(
+                {f.file_path: f.rel_path for f in self.index.files if f.file_path.endswith(".md")}.items(),
+                key=lambda kv: kv[1].lower(),
+            )
+            if not md_files:
+                self.status_msg = "No Markdown documents in current scope."
+                return
+            picked = self._pick_from_list(
+                "Pick Target Document for AI Reply",
+                [(rel, fp) for fp, rel in md_files],
+            )
+            if not picked:
+                return
+            target_fp = picked
+
+        sess = self.store.get_session(self.active_session_id)
+        sess_title = (sess.get("title") if sess else "AI Reply") or "AI Reply"
+        today_str = datetime.date.today().isoformat()
+        heading = f"## AI Notes ({today_str})"
+        block = f"### {sess_title}\n\n{last_reply}"
+        try:
+            wrote = self._append_under_section(target_fp, heading, block)
+            self.status_msg = (
+                f"Appended AI reply to {os.path.basename(target_fp)}" if wrote
+                else f"Already present in {os.path.basename(target_fp)}"
+            )
+        except Exception as exc:
+            self.status_msg = f"Append failed: {exc}"
+
+    def _source_candidates(self) -> List[Tuple[str, Tuple[str, int]]]:
+        vault_root = self._vault_root()
+        opts: List[Tuple[str, Tuple[str, int]]] = []
+        seen_targets = set()
+
+        if self.focused_file is not None and os.path.isfile(self.focused_file.file_path):
+            opts.append((f"[Focused] {self.focused_file.rel_path}", (self.focused_file.file_path, 1)))
+            seen_targets.add((self.focused_file.file_path, 1))
+            cached = va.read_cached_summary(self.focused_file.file_path)
+            if cached and os.path.isfile(cached[0]):
+                opts.append((f"[Summary] {os.path.basename(cached[0])}", (cached[0], 1)))
+                seen_targets.add((cached[0], 1))
+
+        for idx, s in enumerate(self.last_sources, 1):
+            fp = s.get("file_path") or ""
+            rel = s.get("rel_path") or ""
+            if not fp and rel:
+                cand = rel if os.path.isabs(rel) else os.path.join(vault_root, rel)
+                if os.path.isfile(cand):
+                    fp = cand
+            if fp and os.path.isfile(fp):
+                sl = int(s.get("start_line") or 1)
+                if (fp, sl) not in seen_targets:
+                    seen_targets.add((fp, sl))
+                    opts.append((f"[{idx}] {s.get('citation') or os.path.basename(fp)}", (fp, sl)))
+        return opts
+
+    def _open_in_obsidian(self) -> None:
+        opts = self._source_candidates()
+        if not opts:
+            self.status_msg = "No focused file or cited sources to open in Obsidian."
+            return
+        if len(opts) == 1:
+            target_fp = opts[0][1][0]
+        else:
+            picked = self._pick_from_list("Open Document in Obsidian", opts)
+            if not picked:
+                return
+            target_fp = picked[0]
+        vault_root = self._vault_root()
+        if ui.headless_enabled():
+            self.status_msg = f"[headless] {ui.build_obsidian_uri(target_fp, vault_root)}"
+            return
+        ok, msg = ui.open_in_obsidian(target_fp, vault_root)
+        self.status_msg = msg if ok else f"Obsidian failed: {msg}"
+
+    def _open_source_in_editor(self) -> None:
+        opts = self._source_candidates()
+        if not opts:
+            self.status_msg = "No focused file or cited sources to open yet."
+            return
+
+        if len(opts) == 1:
+            target_fp, line_no = opts[0][1]
+        else:
+            picked = self._pick_from_list("Open Source in Editor", opts)
+            if not picked:
+                return
+            target_fp, line_no = picked
+        self._open_file_at_line(target_fp, line_no)
+
+    def _open_file_at_line(self, target_fp: str, line_no: int = 1) -> None:
+        if not target_fp or not os.path.isfile(target_fp):
+            self.status_msg = "Source file not found."
+            return
+        editor = os.environ.get("EDITOR") or DEFAULT_EDITOR
+        if not os.path.exists(editor) and os.path.exists(DEFAULT_EDITOR):
+            editor = DEFAULT_EDITOR
+
+        cmd = [editor]
+        if os.path.basename(editor) in ("nvim", "vim") and line_no > 1:
+            cmd.append(f"+{line_no}")
+        cmd.append(target_fp)
+
+        try:
+            sys.stdout.write("\x1b[?1004l")
+            sys.stdout.flush()
+        except OSError:
+            pass
+        curses.endwin()
+        try:
+            subprocess.run(cmd, env=_gui_env())
+            self.status_msg = f"Closed editor: {os.path.basename(target_fp)}"
+        except Exception as exc:
+            self.status_msg = f"Editor error: {exc}"
+        finally:
+            self.stdscr.refresh()
+            curses.doupdate()
+            try:
+                sys.stdout.write("\x1b[?1004h")
+                sys.stdout.flush()
+            except OSError:
+                pass
+
+    def _run_quiz_inline(self, completed_only: bool = False) -> None:
+        va_bin = next((c for c in VAULT_ASK_CANDIDATES if os.path.isfile(c) and os.access(c, os.X_OK)), "")
+        if not va_bin:
+            self.status_msg = "vault-ask binary not found."
+            return
+        cmd = [va_bin, "--quiz", "--vault-dir", self.vault_dir, "--concepts-dir", self.concepts_dir, "--db-path", self.db_path, "--model", self.model]
+        if completed_only:
+            cmd.append("--completed")
+        if self.index.resolved_course:
+            cmd.extend(["--course", self.index.resolved_course])
+        if self.focused_file is not None and not completed_only:
+            cmd.extend(["--file", self.focused_file.file_path])
+
+        self._close_ollama()
+        try:
+            sys.stdout.write("\x1b[?1004l")
+            sys.stdout.flush()
+        except OSError:
+            pass
+        curses.endwin()
+        try:
+            subprocess.run(cmd, env=_gui_env())
+            try:
+                input("\nPress Enter to return to Vault AI...")
+            except (EOFError, KeyboardInterrupt):
+                pass
+        finally:
+            self.stdscr.refresh()
+            curses.doupdate()
+            try:
+                sys.stdout.write("\x1b[?1004h")
+                sys.stdout.flush()
+            except OSError:
+                pass
+        self.status_msg = "Returned from quiz."
+
+    def _new_chat(self) -> None:
+        sid = self.store.create_session(
+            title="New Chat",
+            course=self.index.resolved_course or "",
+            focus_file=self.focused_file.file_path if self.focused_file else "",
+            model=self.model,
+        )
+        self.active_session_id = sid
+        self.chat_idx = 0
+        self.msg_scroll = 0
+        self.last_sources = []
+        self.last_web = []
+        self.status_msg = "Started new chat."
+
+    def _open_target(self, mode: str) -> None:
+        """Open the focused file (or a picked cited source) in the requested mode."""
+        fp = ""
+        if self.focused_file is not None and os.path.isfile(self.focused_file.file_path):
+            fp = self.focused_file.file_path
+        if not fp:
+            opts = self._source_candidates()
+            if not opts:
+                self.status_msg = "No focused file or cited source to open."
+                return
+            if len(opts) == 1:
+                fp = opts[0][1][0]
+            else:
+                picked = self._pick_from_list("Open Document", opts)
+                if not picked:
+                    return
+                fp = picked[0]
+        if mode in ("tile", "float"):
+            detected = ui.detect_os_hooks().get("windowing", False)
+            if not ui.resolve_os_hook(self.ui_prefs.get("windowing", "auto"), detected):
+                mode = "inline"  # no window hook: standard $EDITOR in place
+        action, msg = ui.open_document(
+            fp, mode, vault_root=self._vault_root(),
+        )
+        if action == "inline":
+            self._open_file_at_line(fp, 1)
+            return
+        self.status_msg = msg
+
+    def _open_default_target(self) -> None:
+        if self.pane == 0:
+            sessions = self.store.list_sessions(self.chat_filter)
+            if 0 <= self.chat_idx < len(sessions):
+                s = sessions[self.chat_idx]
+                self.active_session_id = int(s["id"])
+                self._sync_context_from_session(s)
+                self._load_last_sources_from_active()
+                self.auto_follow = True
+                self.pane = 1
+                self.status_msg = f"Loaded chat: {s['title']}"
+            return
+        if self.pane == 2:
+            self._open_target(self.open_mode)
+            return
+        if self.composer_text.strip():
+            self._submit_composer()
+        else:
+            self._focus_composer()
+
+    def _dispatch_action(self, aid: str) -> None:
+        if aid == "open_default":
+            self._open_default_target()
+        elif aid == "open_inline":
+            self._open_target("inline")
+        elif aid == "open_float":
+            self._open_target("float")
+        elif aid == "open_obsidian":
+            self._open_in_obsidian()
+        elif aid == "compose":
+            self._compose_and_send()
+        elif aid == "copy_last":
+            self._copy_last_reply()
+        elif aid == "export":
+            self._export_active_chat()
+        elif aid == "append_reply":
+            self._append_last_reply_to_doc()
+        elif aid == "switch_course":
+            self._switch_course(None)
+        elif aid == "switch_model":
+            self._pick_model()
+        elif aid == "clear_chat":
+            sess = self.store.get_session(self.active_session_id)
+            title = str((sess or {}).get("title") or "this chat")
+            if not ui.confirm_loop(
+                self.stdscr, "Clear chat messages?",
+                f"Every message in “{title}” will be removed (the chat itself stays).",
+                draw_bg=self.draw, danger=True,
+            ):
+                self.status_msg = "Clear cancelled."
+                return
+            self.store.clear_messages(self.active_session_id)
+            self.last_sources = []
+            self.last_web = []
+            self.status_msg = "Cleared chat messages."
+        elif aid == "pick_file":
+            self._pick_focus_file()
+        elif aid == "summarize":
+            self._summarize_action()
+        elif aid == "open_source":
+            self._open_source_in_editor()
+        elif aid == "open_obsidian":
+            self._open_in_obsidian()
+        elif aid == "toggle_web":
+            self.web_enabled = not self.web_enabled
+            self.status_msg = f"Web lookup {'enabled' if self.web_enabled else 'disabled'}."
+        elif aid == "toggle_think":
+            self._toggle_thinking_mode()
+        elif aid == "theme_picker":
+            self._open_theme_picker()
+        elif aid == "settings":
+            self._open_settings()
+        elif aid == "run_quiz":
+            self._run_quiz_inline(completed_only=False)
+        elif aid == "run_quiz_completed":
+            self._run_quiz_inline(completed_only=True)
+        elif aid == "unload":
+            self._close_ollama()
+            self._backend_cache = (0.0, "")
+            self.status_msg = "Unloaded AI model & freed RAM."
+        elif aid == "new_chat":
+            self._new_chat()
+        elif aid == "pin_chat":
+            pinned = self.store.toggle_pin(self.active_session_id)
+            self.status_msg = "Pinned chat." if pinned else "Unpinned chat."
+        elif aid == "rename_chat":
+            sess = self.store.get_session(self.active_session_id)
+            new_t = self.prompt_input("Rename chat: ", sess["title"] if sess else "")
+            if new_t:
+                self.store.rename_session(self.active_session_id, new_t)
+                self.status_msg = f"Renamed to '{new_t}'."
+        elif aid == "delete_chat":
+            sessions = self.store.list_sessions(self.chat_filter)
+            if sessions:
+                target_s = sessions[self.chat_idx] if self.pane == 0 else self.store.get_session(self.active_session_id)
+                if target_s:
+                    title = str(target_s.get("title") or "this chat")
+                    n_msg = int(target_s.get("msg_count") or 0)
+                    if not ui.confirm_loop(
+                        self.stdscr,
+                        "Delete chat?",
+                        f"“{title}” ({n_msg} message{'s' if n_msg != 1 else ''}) is removed permanently.",
+                        draw_bg=self.draw,
+                        danger=True,
+                    ):
+                        self.status_msg = "Delete cancelled."
+                        return
+                    self.store.delete_session(int(target_s["id"]))
+                    rem = self.store.list_sessions()
+                    if rem:
+                        self.active_session_id = int(rem[0]["id"])
+                        self._sync_context_from_session(rem[0])
+                        self._load_last_sources_from_active()
+                    else:
+                        self._new_chat()
+                    self.status_msg = "Deleted chat."
+        elif aid == "toggle_left":
+            self.show_left = not self.show_left
+            if not self.show_left and self.pane == 0:
+                self.pane = 1
+            self.ui_prefs["show_left"] = self.show_left
+            ui.save_ui_prefs(self.ui_prefs)
+            self.status_msg = "Chat history shown (b)." if self.show_left else "Chat history hidden (b)."
+        elif aid == "toggle_right":
+            self.show_right = not self.show_right
+            if not self.show_right and self.pane == 2:
+                self.pane = 1
+            self.ui_prefs["show_right"] = self.show_right
+            ui.save_ui_prefs(self.ui_prefs)
+            self.status_msg = "Context shown (v)." if self.show_right else "Context hidden (v)."
+
+    def _hovered_pane(self, my: int, mx: int) -> int:
+        for p_idx, (y0, x0, bh, bw) in self._pane_bounds.items():
+            if y0 <= my < y0 + bh and x0 <= mx < x0 + bw:
+                return p_idx
+        return self.pane
+
+    def _load_chat_by_index(self, idx: int) -> None:
+        sessions = self.store.list_sessions(self.chat_filter)
+        if 0 <= idx < len(sessions):
+            s = sessions[idx]
+            self.chat_idx = idx
+            self.active_session_id = int(s["id"])
+            self._sync_context_from_session(s)
+            self._load_last_sources_from_active()
+            self.auto_follow = True
+            self.status_msg = f"Loaded chat: {s['title']}"
+
+    def _handle_mouse(self, mx: int, my: int, bstate: int) -> None:
+        if ui.is_wheel_up(bstate) or ui.is_wheel_down(bstate):
+            delta = -1 if ui.is_wheel_up(bstate) else 1
+            tp = self._hovered_pane(my, mx)
+            if tp == 0:
+                sessions = self.store.list_sessions(self.chat_filter)
+                self.chat_idx = max(0, min(max(0, len(sessions) - 1), self.chat_idx + delta))
+            elif tp == 2:
+                self.insp_scroll = max(0, self.insp_scroll + delta * 2)
+            else:
+                self.auto_follow = False
+                self.msg_scroll = max(0, self.msg_scroll + delta * 3)
+            return
+
+        if not ui.is_left_click(bstate):
+            return
+        hit = self.hits.hit(my, mx)
+        if not hit:
+            return
+        action, payload = hit
+        if action == "focus_pane":
+            p = int(payload)
+            if p == 0:
+                self.show_left = True
+            elif p == 2:
+                self.show_right = True
+            self.pane = p
+        elif action == "select_chat":
+            self._load_chat_by_index(int(payload))
+            self.pane = 1
+        elif action == "open_insp_source":
+            fp, ln = payload
+            action2, msg = ui.open_document(str(fp), self.open_mode, line=int(ln), vault_root=self._vault_root())
+            if action2 == "inline":
+                self._open_file_at_line(str(fp), int(ln))
+            else:
+                self.status_msg = msg
+
+    def run(self) -> None:
+        if self.pending_initial_prompt:
+            p = self.pending_initial_prompt
+            self.pending_initial_prompt = ""
+            self._start_inference(p)
+
+        try:
+            while True:
+                h, w = self.stdscr.getmaxyx()
+                if self.streaming:
+                    self._drain_stream_queue()
+                    self.spinner_idx += 1
+                self.draw()
+
+                try:
+                    ch = self._read_key()
+                except KeyboardInterrupt:
+                    if self.streaming:
+                        self.cancel_stream.set()
+                        self.stream_status = "Cancelling…"
+                        continue
+                    return
+                except curses.error:
+                    continue
+
+                if ch in ("__FOCUS__", "__ESC_SEQ__"):
+                    continue
+                if isinstance(ch, tuple) and ch[0] == "MOUSE":
+                    mx, my, bstate = ch[1]
+                    self._handle_mouse(mx, my, bstate)
+                    continue
+                if ch == "\x1b":
+                    if self.composing:
+                        self.composing = False
+                        self.status_msg = "Composer closed."
+                        continue
+                    if self.filtering:
+                        self.filtering = False
+                        self.chat_filter = ""
+                        continue
+                    if self.streaming:
+                        self.cancel_stream.set()
+                        self.stream_status = "Cancelling…"
+                        continue
+                    if self.chat_filter:
+                        self.chat_filter = ""
+                        continue
+                    continue
+
+                if self.filtering:
+                    if ch in ("\n", "\r", curses.KEY_ENTER):
+                        self.filtering = False
+                    elif ch in ("\b", "\x7f", curses.KEY_BACKSPACE):
+                        self.chat_filter = self.chat_filter[:-1]
+                    elif isinstance(ch, str) and ch.isprintable():
+                        self.chat_filter += ch
+                    continue
+
+                if self.composing:
+                    if ch in ("\n", "\r", curses.KEY_ENTER):
+                        self._submit_composer()
+                        continue
+                    if ch == "\x1b":
+                        self.composing = False
+                        self.status_msg = "Composer closed."
+                        continue
+                    if ch in ("\b", "\x7f", curses.KEY_BACKSPACE):
+                        if self.composer_cursor > 0:
+                            self.composer_text = (self.composer_text[:self.composer_cursor - 1]
+                                                  + self.composer_text[self.composer_cursor:])
+                            self.composer_cursor -= 1
+                    elif ch == curses.KEY_DC:
+                        self.composer_text = (self.composer_text[:self.composer_cursor]
+                                              + self.composer_text[self.composer_cursor + 1:])
+                    elif ch == curses.KEY_LEFT:
+                        self.composer_cursor = max(0, self.composer_cursor - 1)
+                    elif ch == curses.KEY_RIGHT:
+                        self.composer_cursor = min(len(self.composer_text), self.composer_cursor + 1)
+                    elif ch in (curses.KEY_HOME, "\x01"):
+                        self.composer_cursor = 0
+                    elif ch in (curses.KEY_END, "\x05"):
+                        self.composer_cursor = len(self.composer_text)
+                    elif ch == "\x15":  # Ctrl-U
+                        self.composer_text = ""
+                        self.composer_cursor = 0
+                    elif ch == "\x17":  # Ctrl-W
+                        while self.composer_cursor > 0 and self.composer_text[self.composer_cursor - 1].isspace():
+                            self.composer_text = (self.composer_text[:self.composer_cursor - 1]
+                                                  + self.composer_text[self.composer_cursor:])
+                            self.composer_cursor -= 1
+                        while self.composer_cursor > 0 and not self.composer_text[self.composer_cursor - 1].isspace():
+                            self.composer_text = (self.composer_text[:self.composer_cursor - 1]
+                                                  + self.composer_text[self.composer_cursor:])
+                            self.composer_cursor -= 1
+                    elif ch == curses.KEY_UP:
+                        self._history_move(-1)
+                    elif ch == curses.KEY_DOWN:
+                        self._history_move(1)
+                    elif isinstance(ch, str) and ch.isprintable():
+                        self.composer_text = (self.composer_text[:self.composer_cursor] + ch
+                                              + self.composer_text[self.composer_cursor:])
+                        self.composer_cursor += 1
+                    continue
+
+                if ch == "q":
+                    return
+                if ch in (" ", "?"):
+                    self._open_which_key()
+                    continue
+                if ch == "/" and self.pane == 0:
+                    self.filtering = True
+                    continue
+                if ch == "1":
+                    self.show_left = True
+                    self.pane = 0
+                    continue
+                if ch == "2":
+                    self.pane = 1
+                    continue
+                if ch == "3":
+                    self.show_right = True
+                    self.pane = 2
+                    continue
+
+                # Pane switching
+                _h_now, w_now = self.stdscr.getmaxyx()
+                visible_panes = self._visible_panes(w_now)
+                if ch in ("\t", curses.KEY_RIGHT):
+                    cur_i = visible_panes.index(self.pane) if self.pane in visible_panes else 0
+                    self.pane = visible_panes[(cur_i + 1) % len(visible_panes)]
+                    continue
+                if ch in ("SHIFT_TAB", curses.KEY_LEFT):
+                    cur_i = visible_panes.index(self.pane) if self.pane in visible_panes else 0
+                    self.pane = visible_panes[(cur_i - 1) % len(visible_panes)]
+                    continue
+
+                # Arrow/vim navigation: ↑/↓, j/k, g/G, h/l, Home/End, Ctrl-D/U/F/B
+                nav = self.vim.feed_vim(ch)
+                if nav in ("left", "right"):
+                    cur_i = visible_panes.index(self.pane) if self.pane in visible_panes else 0
+                    self.pane = visible_panes[(cur_i + (1 if nav == "right" else -1)) % len(visible_panes)]
+                    continue
+                if nav:
+                    if self.pane == 0:
+                        sessions = self.store.list_sessions(self.chat_filter)
+                        if nav == "top":
+                            self.chat_idx = 0
+                        elif nav == "bottom":
+                            self.chat_idx = max(0, len(sessions) - 1)
+                        else:
+                            self.chat_idx = max(0, min(
+                                max(0, len(sessions) - 1),
+                                self.chat_idx + ui.nav_delta(nav, half=5, page=max(5, h - 4))))
+                    elif self.pane == 2:
+                        if nav == "top":
+                            self.insp_scroll = 0
+                        elif nav == "bottom":
+                            self.insp_scroll = 9999
+                        else:
+                            self.insp_scroll = max(0, self.insp_scroll + ui.nav_delta(
+                                nav, half=5, page=max(5, h - 4)))
+                    else:
+                        if nav == "top":
+                            self.auto_follow = False
+                            self.msg_scroll = 0
+                        elif nav == "bottom":
+                            self.auto_follow = True
+                        else:
+                            self.auto_follow = False
+                            self.msg_scroll = max(0, self.msg_scroll + ui.nav_delta(
+                                nav, half=5, page=max(5, h - 6)))
+                    continue
+
+                if ch in ("\n", "\r", curses.KEY_ENTER):
+                    self._open_default_target()
+                    continue
+
+                # Direct hotkeys
+                hotkey_map = {
+                    "i": "compose",
+                    "a": "compose",
+                    "f": "pick_file",
+                    "S": "summarize",
+                    "o": "open_inline",
+                    "V": "open_float",
+                    "O": "open_obsidian",
+                    "A": "append_reply",
+                    "w": "toggle_web",
+                    "t": "toggle_think",
+                    "T": "theme_picker",
+                    "Q": "run_quiz",
+                    "E": "run_quiz_completed",
+                    "e": "export",
+                    "y": "copy_last",
+                    "n": "new_chat",
+                    "p": "pin_chat",
+                    "r": "rename_chat",
+                    "d": "delete_chat",
+                    "c": "switch_course",
+                    "m": "switch_model",
+                    "b": "toggle_left",
+                    "v": "toggle_right",
+                    "u": "unload",
+                    "X": "clear_chat",
+                    ",": "settings",
+                }
+                if isinstance(ch, str) and ch in hotkey_map:
+                    self._dispatch_action(hotkey_map[ch])
+        finally:
+            self._close_ollama()
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    signal.signal(signal.SIGHUP, lambda *_: os._exit(0))
+
+    parser = argparse.ArgumentParser(prog="vault-ai", description="Persistent Vault AI TUI")
+    parser.add_argument("--course", help="Initial course scope")
+    parser.add_argument("--file", dest="focus_file", help="Initial focused note or transcript")
+    parser.add_argument("--web", action="store_true", help="Enable Wikipedia/DuckDuckGo lookup on start")
+    parser.add_argument("--prompt", default="", help="Send an initial prompt immediately on launch")
+    parser.add_argument("--new", action="store_true", help="Always open a fresh chat session")
+    parser.add_argument("--backend", choices=["auto", "mlx", "ollama"], help="Inference backend override")
+    parser.add_argument("--thinking", choices=["auto", "on", "off"], help="Reasoning <think> mode override")
+    parser.add_argument("--model", help="Override VAULT_ASK_MODEL")
+    parser.add_argument("--vault-dir", help="Override ~/vault/Classes")
+    parser.add_argument("--concepts-dir", default=va.DEFAULT_CONCEPTS_DIR, help="Override ~/vault/Concepts")
+    parser.add_argument("--db-path", default=va.DEFAULT_DB_PATH, help="Override todos.db")
+    parser.add_argument("--chats-db", default=DEFAULT_CHATS_DB, help="Override chats.db")
+    parser.add_argument("--config", default=va.DEFAULT_CONFIG_PATH, help="Override config.env")
+    args = parser.parse_args(argv)
+
+    cfg = va.load_env_config(os.path.expanduser(args.config))
+    prefs = ui.load_ui_prefs(config_env=cfg)
+    rt = va.resolve_runtime_settings(
+        cfg=cfg,
+        args_backend=args.backend,
+        args_model=args.model or prefs.get("ai_model") or None,
+        args_thinking=args.thinking,
+    )
+    vault_dir = os.path.expanduser(
+        args.vault_dir or prefs.get("vault_dir")
+        or ui.cfg_setting(cfg, "STUDY_DESK_VAULT_DIR", "COURSE_VAULT_DIR")
+        or va.DEFAULT_VAULT_DIR
+    )
+    model = rt["model"]
+    embed_model = rt["embed_model"]
+    keep_alive = rt["keep_alive"]
+
+    if not sys.stdin.isatty() or not os.isatty(0):
+        return 0
+    try:
+        curses.wrapper(
+            lambda stdscr: VaultAITUI(
+                stdscr=stdscr,
+                vault_dir=vault_dir,
+                concepts_dir=os.path.expanduser(args.concepts_dir),
+                db_path=os.path.expanduser(
+                    args.db_path or prefs.get("todos_db") or cfg.get("TODO_DB_PATH") or va.DEFAULT_DB_PATH
+                ),
+                chats_db=os.path.expanduser(args.chats_db),
+                embed_cache=va.DEFAULT_EMBED_CACHE,
+                model=model,
+                embed_model=embed_model,
+                keep_alive=keep_alive,
+                initial_course=args.course,
+                initial_file=args.focus_file,
+                initial_web=args.web,
+                initial_prompt=args.prompt,
+                force_new=args.new,
+                config_path=os.path.expanduser(args.config),
+                backend=args.backend,
+                thinking=args.thinking,
+            ).run()
+        )
+    except (EOFError, curses.error, KeyboardInterrupt, OSError):
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

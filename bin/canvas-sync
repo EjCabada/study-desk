@@ -1,0 +1,1557 @@
+#!/usr/bin/env python3
+# @subsystem: courses
+# @triggers: cli (canvas-sync --init|--import-syllabus|--archive), course TUI (s/S/A)
+# @reads: ~/.config/canvas-sync/config.env, ~/vault/Classes/*, ~/.local/share/todo-tui/todos.db
+# @writes: ~/.config/canvas-sync/config.env (--init), ~/vault/Classes/*, ~/vault/Archive/*, ~/.local/share/todo-tui/todos.db
+# @calls: pdftotext, mdls, textutil, todo (sync), sketchybar (--trigger todo_updated)
+"""
+canvas-sync — Zero-Daemon ASU Canvas (.ics + optional API) -> Obsidian & To-Do Sync
+===================================================================================
+Pulls Canvas calendar (.ics) assignments and optional Canvas REST API syllabi/modules
+into clean Markdown notes under ~/vault/Classes/<Course>/ and upserts tasks into
+~/.local/share/todo-tui/todos.db (with Apple Reminders + SketchyBar sync).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import html
+from html.parser import HTMLParser
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from typing import Any, Dict, List, Optional, Tuple
+import urllib.error
+import urllib.request
+
+try:
+    from zoneinfo import ZoneInfo  # Python 3.9+
+except ImportError:
+    ZoneInfo = None  # type: ignore
+
+
+DEFAULT_CONFIG_PATH = os.path.expanduser("~/.config/canvas-sync/config.env")
+DEFAULT_VAULT_DIR = os.path.expanduser("~/vault/Classes")
+DEFAULT_DB_PATH = os.path.expanduser("~/.local/share/todo-tui/todos.db")
+SKETCHYBAR_BIN = "/opt/homebrew/bin/sketchybar"
+PDFTOTEXT_BIN = "/opt/homebrew/bin/pdftotext"
+MDLS_BIN = "/usr/bin/mdls"
+TEXTUTIL_BIN = "/usr/bin/textutil"
+TODO_CANDIDATES = (
+    os.path.expanduser("~/.local/bin/todo"),
+    os.path.expanduser("~/dotfiles/bin/.local/bin/todo"),
+)
+PAST_CUTOFF_DAYS = 14
+NOTES_MARKER_RE = re.compile(r"(?m)^## My Notes\s*$")
+LINKED_NOTES_MARKER_RE = re.compile(r"(?m)^## Linked Notes\s*$")
+EXAM_RE = re.compile(r"\b(quiz|exam|midterm|final|test|check-in)\b", re.IGNORECASE)
+ASU_COURSE_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])([A-Za-z]{2,5})[\s-]?(\d{3}[A-Za-z]?)(?=$|[^A-Za-z0-9])"
+)
+PREFIX_COURSE_RE = re.compile(
+    r"^\s*([A-Za-z]{2,5})[\s-]?(\d{3}[A-Za-z]?)\s*[:\-–—]\s*(.+)$"
+)
+
+CONFIG_TEMPLATE = """# canvas-sync configuration (chmod 600 — never commit to git)
+# Primary zero-auth source: Canvas -> Calendar -> Calendar Feed (.ics URL)
+CANVAS_ICS_URL=""
+
+# Optional Canvas REST API enrichment (for Syllabus.md & Modules.md)
+# CANVAS_BASE_URL="https://canvas.asu.edu"
+# CANVAS_API_TOKEN=""
+
+# Optional course name/pattern aliases -> Vault folder name (comma-separated key=value or JSON)
+# COURSE_ALIASES="Religion in America=REL321, Data Structures=CSE310"
+
+# Optional path overrides
+# STUDY_DESK_VAULT_DIR="~/vault/Classes"
+# TODO_DB_PATH="~/.local/share/todo-tui/todos.db"
+
+# Local Vault RAG & Quiz CLI / Study TUI settings
+# Backends: auto (prefers MLX on Apple Silicon), mlx, ollama
+# VAULT_ASK_BACKEND="auto"
+# VAULT_ASK_MODEL="mlx-community/Qwen3.5-4B-4bit"
+# VAULT_ASK_OLLAMA_MODEL="qwen2.5:7b"
+# VAULT_ASK_EMBED_MODEL="nomic-embed-text"
+# VAULT_ASK_THINKING="auto"
+# STUDY_TUI_THEME="catppuccin-mocha"
+"""
+
+
+# ==============================================================================
+# 1. CONFIG & HELPERS
+# ==============================================================================
+def init_config(config_path: str) -> int:
+    cfg_dir = os.path.dirname(config_path)
+    os.makedirs(cfg_dir, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(cfg_dir, 0o700)
+    except OSError:
+        pass
+
+    if os.path.exists(config_path):
+        try:
+            os.chmod(config_path, 0o600)
+        except OSError:
+            pass
+        print(f"Config already exists (left untouched): {config_path}")
+        return 0
+
+    fd = os.open(config_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(CONFIG_TEMPLATE)
+    os.chmod(config_path, 0o600)
+    print(f"Created config template (chmod 600): {config_path}")
+    print("Set CANVAS_ICS_URL inside that file, then run: canvas-sync")
+    return 0
+
+
+def load_env_config(config_path: str) -> Dict[str, str]:
+    cfg: Dict[str, str] = {}
+    if not os.path.isfile(config_path):
+        return cfg
+    with open(config_path, "r", encoding="utf-8", errors="replace") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                val = val[1:-1]
+            if key:
+                cfg[key] = val
+    return cfg
+
+
+def atomic_write_if_changed(path: str, content: str) -> bool:
+    """Write content atomically via temp+os.replace only if bytes differ (iCloud bird safe)."""
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                if f.read() == content:
+                    return False
+        except OSError:
+            pass
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.replace(tmp_path, path)
+    return True
+
+
+def preserve_notes_section(existing_path: str) -> str:
+    """Preserve user-added `## My Notes` and `## Linked Notes` sections across re-syncs."""
+    if os.path.isfile(existing_path):
+        try:
+            with open(existing_path, "r", encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            m_notes = NOTES_MARKER_RE.search(text)
+            m_linked = LINKED_NOTES_MARKER_RE.search(text)
+            if m_notes:
+                preserved = text[m_notes.start():].rstrip() + "\n"
+                if m_linked and m_linked.start() < m_notes.start():
+                    tail = text[m_linked.start():m_notes.start()]
+                    next_h = re.search(r"(?m)^## ", tail[len("## Linked Notes"):])
+                    linked_blk = tail[: len("## Linked Notes") + next_h.start()] if next_h else tail
+                    preserved = preserved.rstrip() + "\n\n" + linked_blk.strip() + "\n"
+                return preserved
+            if m_linked:
+                tail = text[m_linked.start():]
+                next_h = re.search(r"(?m)^## ", tail[len("## Linked Notes"):])
+                linked_blk = tail[: len("## Linked Notes") + next_h.start()] if next_h else tail
+                return "## My Notes\n\n" + linked_blk.strip() + "\n"
+        except OSError:
+            pass
+    return "## My Notes\n\n"
+
+
+def parse_course_aliases(raw: str) -> Dict[str, str]:
+    """Parse COURSE_ALIASES from `key=VAL, key2=VAL2` or JSON dict string."""
+    aliases: Dict[str, str] = {}
+    s = (raw or "").strip()
+    if not s:
+        return aliases
+    if s.startswith("{"):
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    ks = str(k).strip()
+                    vs = str(v).strip()
+                    if ks and vs:
+                        aliases[ks] = vs
+                return aliases
+        except ValueError:
+            pass
+    for part in re.split(r"[,;\n]+", s):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        ks, vs = k.strip(), v.strip()
+        if ks and vs:
+            aliases[ks] = vs
+    return aliases
+
+
+def yaml_scalar(value: str) -> str:
+    if value == "":
+        return '""'
+    if re.search(r'[:#\n\r"\'\[\]{}&*!|>`%@]|^\s|\s$', value):
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return value
+
+
+def _match_alias(text: str, aliases: Optional[Dict[str, str]]) -> Optional[str]:
+    if not aliases or not text:
+        return None
+    low = text.lower()
+    for key in sorted(aliases.keys(), key=len, reverse=True):
+        if key.lower() == low or key.lower() in low:
+            return normalize_course_name(aliases[key])
+    return None
+
+
+def extract_course_and_title(
+    summary: str,
+    aliases: Optional[Dict[str, str]] = None,
+) -> Tuple[str, str]:
+    """
+    Extract course code from bracketed suffix (`[2026FallB-X-REL321-12345]`, `[REL 321]`),
+    leading prefix (`REL321: Title`), or COURSE_ALIASES, and return (course, clean_title).
+    """
+    raw = summary.strip() or "Untitled Assignment"
+    course = "General"
+    clean = raw
+
+    matches = list(re.finditer(r"\[([^\[\]]+)\]", raw))
+    if matches:
+        # Prefer the last bracket group matching an alias or course code
+        target_m = matches[-1]
+        for m in reversed(matches):
+            inner_cand = m.group(1).strip()
+            if _match_alias(inner_cand, aliases) or ASU_COURSE_RE.search(inner_cand):
+                target_m = m
+                break
+        inner = target_m.group(1).strip()
+        aliased = _match_alias(inner, aliases)
+        m_asu = ASU_COURSE_RE.search(inner)
+        if aliased:
+            course = aliased
+        elif m_asu:
+            course = f"{m_asu.group(1).upper()}{m_asu.group(2).upper()}"
+        else:
+            sanitized = re.sub(r"[^A-Za-z0-9_-]+", "-", inner).strip("-")
+            if sanitized:
+                course = sanitized[:32]
+        clean = (raw[:target_m.start()] + raw[target_m.end():]).strip()
+        clean = re.sub(r"\s{2,}", " ", clean).strip(" -–—:")
+        if not clean:
+            clean = raw
+
+    if course == "General":
+        m_pre = PREFIX_COURSE_RE.match(clean)
+        if m_pre:
+            course = f"{m_pre.group(1).upper()}{m_pre.group(2).upper()}"
+            rest = m_pre.group(3).strip()
+            if rest:
+                clean = rest
+
+    if course == "General":
+        aliased = _match_alias(raw, aliases)
+        if aliased:
+            course = aliased
+
+    # Allow COURSE_ALIASES to remap an extracted course code as well
+    if aliases:
+        remapped = _match_alias(course, aliases)
+        if remapped and course != "General":
+            for k, v in aliases.items():
+                if k.strip().lower() == course.lower():
+                    course = normalize_course_name(v)
+                    break
+
+    return course, clean
+
+
+def normalize_course_name(raw_name: str, aliases: Optional[Dict[str, str]] = None) -> str:
+    if aliases:
+        for k, v in aliases.items():
+            if k.strip().lower() == (raw_name or "").strip().lower():
+                raw_name = v
+                break
+    m_asu = ASU_COURSE_RE.search(raw_name or "")
+    if m_asu:
+        return f"{m_asu.group(1).upper()}{m_asu.group(2).upper()}"
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "-", (raw_name or "").strip()).strip("-")
+    return cleaned[:32] or "General"
+
+
+def classify_event_kind(title: str) -> str:
+    return "exam" if EXAM_RE.search(title or "") else "assignment"
+
+
+def clean_input_path(raw: str) -> str:
+    """Clean drag-and-drop terminal file paths (quotes & backslash-escaped spaces/symbols)."""
+    p = (raw or "").strip()
+    if len(p) >= 2 and p[0] == p[-1] and p[0] in ('"', "'"):
+        p = p[1:-1]
+    elif "\\" in p:
+        p = re.sub(r"\\(.)", r"\1", p)
+    return os.path.expanduser(p.strip())
+
+
+def resolve_existing_course_dir(vault_dir: str, course_input: str) -> str:
+    """Resolve an existing course directory case-insensitively, else normalize."""
+    target = course_input.strip()
+    if os.path.isdir(vault_dir):
+        for name in os.listdir(vault_dir):
+            if os.path.isdir(os.path.join(vault_dir, name)) and name.lower() == target.lower():
+                return name
+    return normalize_course_name(target)
+
+
+def ensure_course_dirs(course_dir: str) -> None:
+    for sub in ("Assignments", "Notes", "Files"):
+        os.makedirs(os.path.join(course_dir, sub), exist_ok=True)
+
+
+def slugify(title: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+    return (slug[:64].rstrip("-")) or "assignment"
+
+
+# ==============================================================================
+# 2. HTML -> MARKDOWN CONVERTER
+# ==============================================================================
+class _HTMLToMarkdownParser(HTMLParser):
+    """Lightweight stdlib HTML -> Markdown converter for Canvas X-ALT-DESC & syllabi."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.out: List[str] = []
+        self.skip_depth = 0
+        self.in_pre = False
+        self.in_code = False
+        self.list_stack: List[Tuple[str, int]] = []
+        self.link_stack: List[Tuple[str, List[str]]] = []
+        self.table_row_cells: List[str] = []
+        self.in_table_cell = False
+        self.cell_buf: List[str] = []
+
+    def _emit(self, text: str) -> None:
+        if self.in_table_cell:
+            self.cell_buf.append(text)
+        elif self.link_stack:
+            self.link_stack[-1][1].append(text)
+        else:
+            self.out.append(text)
+
+    def _ensure_blank_line(self) -> None:
+        joined = "".join(self.out)
+        if not joined:
+            return
+        if joined.endswith("\n\n"):
+            return
+        if joined.endswith("\n"):
+            self.out.append("\n")
+        else:
+            self.out.append("\n\n")
+
+    def _ensure_newline(self) -> None:
+        joined = "".join(self.out)
+        if joined and not joined.endswith("\n"):
+            self.out.append("\n")
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t in ("script", "style", "head"):
+            self.skip_depth += 1
+            return
+        if self.skip_depth > 0:
+            return
+
+        if t in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            self._ensure_blank_line()
+            level = int(t[1])
+            self._emit("#" * level + " ")
+        elif t in ("p", "div", "section", "article"):
+            self._ensure_blank_line()
+        elif t == "br":
+            self._emit("\n")
+        elif t == "hr":
+            self._ensure_blank_line()
+            self._emit("---\n\n")
+        elif t == "blockquote":
+            self._ensure_blank_line()
+            self._emit("> ")
+        elif t == "ul":
+            self._ensure_newline()
+            self.list_stack.append(("ul", 0))
+        elif t == "ol":
+            self._ensure_newline()
+            self.list_stack.append(("ol", 0))
+        elif t == "li":
+            self._ensure_newline()
+            indent = "  " * max(0, len(self.list_stack) - 1)
+            if self.list_stack and self.list_stack[-1][0] == "ol":
+                kind, cnt = self.list_stack[-1]
+                cnt += 1
+                self.list_stack[-1] = (kind, cnt)
+                self._emit(f"{indent}{cnt}. ")
+            else:
+                self._emit(f"{indent}- ")
+        elif t in ("strong", "b"):
+            self._emit("**")
+        elif t in ("em", "i"):
+            self._emit("*")
+        elif t == "pre":
+            self._ensure_blank_line()
+            self.in_pre = True
+            self._emit("```\n")
+        elif t == "code":
+            if not self.in_pre:
+                self.in_code = True
+                self._emit("`")
+        elif t == "a":
+            href = attr_map.get("href", "").strip()
+            self.link_stack.append((href, []))
+        elif t == "tr":
+            self.table_row_cells = []
+        elif t in ("td", "th"):
+            self.in_table_cell = True
+            self.cell_buf = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "head"):
+            if self.skip_depth > 0:
+                self.skip_depth -= 1
+            return
+        if self.skip_depth > 0:
+            return
+
+        if t in ("h1", "h2", "h3", "h4", "h5", "h6", "p", "div", "section", "article", "blockquote"):
+            self._ensure_blank_line()
+        elif t in ("ul", "ol"):
+            if self.list_stack:
+                self.list_stack.pop()
+            self._ensure_blank_line()
+        elif t == "li":
+            self._ensure_newline()
+        elif t in ("strong", "b"):
+            self._emit("**")
+        elif t in ("em", "i"):
+            self._emit("*")
+        elif t == "pre":
+            self.in_pre = False
+            self._ensure_newline()
+            self._emit("```\n\n")
+        elif t == "code":
+            if not self.in_pre and self.in_code:
+                self.in_code = False
+                self._emit("`")
+        elif t == "a":
+            if self.link_stack:
+                href, text_parts = self.link_stack.pop()
+                label = re.sub(r"\s+", " ", "".join(text_parts)).strip()
+                if href and label and label != href:
+                    self._emit(f"[{label}]({href})")
+                elif href:
+                    self._emit(href)
+                else:
+                    self._emit(label)
+        elif t in ("td", "th"):
+            self.in_table_cell = False
+            cell_txt = re.sub(r"\s+", " ", "".join(self.cell_buf)).strip()
+            self.table_row_cells.append(cell_txt)
+            self.cell_buf = []
+        elif t == "tr":
+            if any(self.table_row_cells):
+                self._ensure_newline()
+                self._emit("| " + " | ".join(self.table_row_cells) + " |\n")
+            self.table_row_cells = []
+
+    def handle_data(self, data: str) -> None:
+        if self.skip_depth > 0:
+            return
+        if self.in_pre:
+            self._emit(data)
+            return
+        # Collapse inline HTML whitespace while preserving meaningful spacing
+        text = data.replace("\r", "")
+        text = re.sub(r"[ \t\n]+", " ", text)
+        if not text.strip():
+            # Avoid leading spaces at start of lines
+            current = "".join(self.cell_buf if self.in_table_cell else self.out)
+            if not current or current.endswith(("\n", " ", "> ", "- ", "* ", "`")):
+                return
+            self._emit(" ")
+            return
+        self._emit(text)
+
+    def get_markdown(self) -> str:
+        raw = "".join(self.out)
+        # Clean trailing whitespace per line and collapse 3+ newlines
+        lines = [ln.rstrip() for ln in raw.splitlines()]
+        cleaned = "\n".join(lines)
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+        return cleaned
+
+
+def html_to_markdown(raw_html: str) -> str:
+    if not raw_html or not raw_html.strip():
+        return ""
+    parser = _HTMLToMarkdownParser()
+    parser.feed(raw_html)
+    parser.close()
+    md = parser.get_markdown()
+    return html.unescape(md).strip()
+
+
+# ==============================================================================
+# 3. RFC 5545 .ICS PARSER
+# ==============================================================================
+def unescape_ics_text(val: str) -> str:
+    # Order matters: process escaped backslash last via placeholder or single-pass regex
+    def _repl(m: re.Match) -> str:
+        ch = m.group(1)
+        if ch in ("n", "N"):
+            return "\n"
+        if ch == ",":
+            return ","
+        if ch == ";":
+            return ";"
+        if ch == "\\":
+            return "\\"
+        return ch
+
+    return re.sub(r"\\([nN,;\\])", _repl, val)
+
+
+def parse_ics_datetime(raw_val: str, params: Dict[str, str]) -> Tuple[Optional[int], int, str]:
+    """
+    Returns (due_epoch, has_time, due_iso_str) matching todo's DB convention:
+      - DATE-only -> local 23:59:00, has_time=0, YYYY-MM-DD
+      - DATE-TIME -> local epoch, has_time=1, YYYY-MM-DDTHH:MM
+    """
+    val = raw_val.strip()
+    local_tz = datetime.datetime.now().astimezone().tzinfo
+
+    # Date-only: YYYYMMDD or VALUE=DATE
+    m_date = re.fullmatch(r"(\d{4})(\d{2})(\d{2})", val)
+    if m_date or params.get("VALUE", "").upper() == "DATE":
+        if m_date:
+            y, mo, d = int(m_date.group(1)), int(m_date.group(2)), int(m_date.group(3))
+            dt_date = datetime.date(y, mo, d)
+            dt_local = datetime.datetime.combine(dt_date, datetime.time(23, 59, 0)).replace(
+                tzinfo=local_tz
+            )
+            return int(dt_local.timestamp()), 0, dt_date.isoformat()
+
+    m_dt = re.fullmatch(r"(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z)?", val)
+    if m_dt:
+        y, mo, d = int(m_dt.group(1)), int(m_dt.group(2)), int(m_dt.group(3))
+        hh, mm, ss = int(m_dt.group(4)), int(m_dt.group(5)), int(m_dt.group(6))
+        is_utc = bool(m_dt.group(7))
+        tz = local_tz
+        if is_utc:
+            tz = datetime.timezone.utc
+        elif "TZID" in params and ZoneInfo is not None:
+            try:
+                tz = ZoneInfo(params["TZID"])
+            except Exception:
+                tz = local_tz
+        dt_obj = datetime.datetime(y, mo, d, hh, mm, ss, tzinfo=tz)
+        dt_local = dt_obj.astimezone(local_tz)
+        return int(dt_local.timestamp()), 1, dt_local.strftime("%Y-%m-%dT%H:%M")
+
+    return None, 0, ""
+
+
+def parse_ics_events(
+    ics_text: str,
+    aliases: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    # RFC 5545 unfolding: CRLF or LF followed by single SPACE or HTAB
+    unfolded = re.sub(r"\r?\n[ \t]", "", ics_text)
+    lines = unfolded.splitlines()
+
+    events: List[Dict[str, Any]] = []
+    cur_props: Optional[Dict[str, Tuple[Dict[str, str], str]]] = None
+
+    for raw_line in lines:
+        line = raw_line.rstrip("\r")
+        if line == "BEGIN:VEVENT":
+            cur_props = {}
+            continue
+        if line == "END:VEVENT":
+            if cur_props is not None:
+                events.append(_build_event(cur_props, aliases=aliases))
+            cur_props = None
+            continue
+        if cur_props is None or ":" not in line:
+            continue
+
+        head, value = line.split(":", 1)
+        parts = head.split(";")
+        prop_name = parts[0].strip().upper()
+        params: Dict[str, str] = {}
+        for p in parts[1:]:
+            if "=" in p:
+                pk, pv = p.split("=", 1)
+                params[pk.strip().upper()] = pv.strip().strip('"')
+        cur_props[prop_name] = (params, value)
+
+    return [ev for ev in events if ev.get("uid") or ev.get("raw_summary")]
+
+
+def _build_event(
+    props: Dict[str, Tuple[Dict[str, str], str]],
+    aliases: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    summary_raw = unescape_ics_text(props.get("SUMMARY", ({}, ""))[1])
+    course, title = extract_course_and_title(summary_raw, aliases=aliases)
+
+    uid = unescape_ics_text(props.get("UID", ({}, ""))[1]).strip()
+    if not uid:
+        uid = hashlib.sha1(f"{course}:{title}".encode("utf-8")).hexdigest()[:16]
+
+    url = unescape_ics_text(props.get("URL", ({}, ""))[1]).strip()
+
+    dt_params, dt_val = props.get("DTSTART") or props.get("DTEND") or ({}, "")
+    due_epoch, has_time, due_iso = parse_ics_datetime(dt_val, dt_params)
+
+    alt_desc = unescape_ics_text(props.get("X-ALT-DESC", ({}, ""))[1]).strip()
+    plain_desc = unescape_ics_text(props.get("DESCRIPTION", ({}, ""))[1]).strip()
+
+    body_md = ""
+    if alt_desc:
+        body_md = html_to_markdown(alt_desc)
+    if not body_md and plain_desc:
+        if "<" in plain_desc and ">" in plain_desc and re.search(r"</?(p|div|br|li|a|strong|em)\b", plain_desc, re.I):
+            body_md = html_to_markdown(plain_desc)
+        else:
+            body_md = re.sub(r"\n{3,}", "\n\n", plain_desc).strip()
+
+    # Canvas sometimes embeds a "View assignment" URL only in DESCRIPTION if URL property is omitted
+    if not url and plain_desc:
+        m_url = re.search(r"https?://[^\s<>\"]+", plain_desc)
+        if m_url:
+            url = m_url.group(0).rstrip(".,);")
+
+    return {
+        "uid": uid,
+        "raw_summary": summary_raw,
+        "course": course,
+        "title": title,
+        "kind": classify_event_kind(title),
+        "due_epoch": due_epoch,
+        "has_time": has_time,
+        "due_iso": due_iso,
+        "url": url,
+        "body_md": body_md,
+    }
+
+
+# ==============================================================================
+# 4. OPTIONAL CANVAS REST API ENRICHMENT
+# ==============================================================================
+def _canvas_api_get(base_url: str, token: str, path: str) -> Any:
+    url = base_url.rstrip("/") + path
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "User-Agent": "canvas-sync/1.0",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def sync_canvas_api_enrichment(
+    base_url: str,
+    token: str,
+    vault_dir: str,
+    dry_run: bool = False,
+    aliases: Optional[Dict[str, str]] = None,
+) -> Tuple[int, List[str]]:
+    """Fetch Syllabi & Modules via Canvas REST API when CANVAS_API_TOKEN is set."""
+    written = 0
+    warnings: List[str] = []
+    try:
+        courses = _canvas_api_get(
+            base_url,
+            token,
+            "/api/v1/courses?enrollment_state=active&include[]=syllabus_body&per_page=50",
+        )
+        if not isinstance(courses, list):
+            return 0, ["Canvas API returned non-list for /courses"]
+    except Exception as exc:
+        return 0, [f"Canvas API enrichment skipped: {exc}"]
+
+    for c in courses:
+        if not isinstance(c, dict) or not c.get("id"):
+            continue
+        raw_code = c.get("course_code") or c.get("sis_course_id") or c.get("name") or ""
+        course_code = normalize_course_name(str(raw_code), aliases=aliases)
+        course_name = str(c.get("name") or course_code).strip()
+        course_dir = os.path.join(vault_dir, course_code)
+
+        # Syllabus.md
+        syllabus_html = c.get("syllabus_body") or ""
+        if syllabus_html.strip():
+            syl_md = html_to_markdown(syllabus_html)
+            syl_path = os.path.join(course_dir, "Syllabus.md")
+            notes = preserve_notes_section(syl_path)
+            content = (
+                f"---\n"
+                f"course: {yaml_scalar(course_code)}\n"
+                f"title: {yaml_scalar(course_name + ' Syllabus')}\n"
+                f"---\n\n"
+                f"# {course_code} Syllabus\n\n"
+                f"{syl_md}\n\n"
+                f"{notes}"
+            )
+            if dry_run or atomic_write_if_changed(syl_path, content):
+                written += 1
+
+        # Modules.md
+        try:
+            modules = _canvas_api_get(
+                base_url,
+                token,
+                f"/api/v1/courses/{c['id']}/modules?include[]=items&per_page=50",
+            )
+            if isinstance(modules, list) and modules:
+                lines = [
+                    "---",
+                    f"course: {yaml_scalar(course_code)}",
+                    f"title: {yaml_scalar(course_name + ' Modules')}",
+                    "---",
+                    "",
+                    f"# {course_code} Modules",
+                    "",
+                ]
+                for mod in modules:
+                    m_name = str(mod.get("name") or "Untitled Module").strip()
+                    lines.append(f"## {m_name}")
+                    items = mod.get("items") or []
+                    if not items:
+                        lines.append("- _(No items)_")
+                    for it in items:
+                        it_title = str(it.get("title") or "Item").strip()
+                        it_type = str(it.get("type") or "").strip()
+                        it_url = str(it.get("html_url") or it.get("external_url") or "").strip()
+                        suffix = f" ({it_type})" if it_type else ""
+                        if it_url:
+                            lines.append(f"- [{it_title}]({it_url}){suffix}")
+                        else:
+                            lines.append(f"- {it_title}{suffix}")
+                    lines.append("")
+                mod_path = os.path.join(course_dir, "Modules.md")
+                notes = preserve_notes_section(mod_path)
+                content = "\n".join(lines).rstrip() + "\n\n" + notes
+                if dry_run or atomic_write_if_changed(mod_path, content):
+                    written += 1
+        except Exception as exc:
+            warnings.append(f"Modules fetch failed for {course_code}: {exc}")
+
+    return written, warnings
+
+
+# ==============================================================================
+# 5. OBSIDIAN VAULT WRITER
+# ==============================================================================
+def assign_unique_slugs(events: List[Dict[str, Any]]) -> None:
+    used: Dict[Tuple[str, str], str] = {}
+    for ev in events:
+        course = ev["course"]
+        base_slug = slugify(ev["title"])
+        key = (course, base_slug)
+        if key not in used or used[key] == ev["uid"]:
+            used[key] = ev["uid"]
+            ev["slug"] = base_slug
+        else:
+            short_h = hashlib.sha1(ev["uid"].encode("utf-8")).hexdigest()[:6]
+            ev["slug"] = f"{base_slug}-{short_h}"
+
+
+def write_course_index(
+    course: str,
+    course_dir: str,
+    c_events: List[Dict[str, Any]],
+    dry_run: bool = False,
+) -> bool:
+    """Build or update `<Course>/Index.md` grouped into Resources, Quizzes & Exams, and Assignments."""
+    index_path = os.path.join(course_dir, "Index.md")
+    notes = preserve_notes_section(index_path)
+    has_syllabus = os.path.isfile(os.path.join(course_dir, "Syllabus.md"))
+    has_modules = os.path.isfile(os.path.join(course_dir, "Modules.md"))
+
+    notes_dir = os.path.join(course_dir, "Notes")
+    recent_notes: List[str] = []
+    if os.path.isdir(notes_dir):
+        note_files = [
+            fn for fn in os.listdir(notes_dir)
+            if fn.endswith(".md") and not fn.startswith(".")
+        ]
+        note_files.sort(
+            key=lambda fn: os.path.getmtime(os.path.join(notes_dir, fn)),
+            reverse=True,
+        )
+        recent_notes = note_files[:5]
+
+    idx_lines = [
+        "---",
+        f"course: {yaml_scalar(course)}",
+        "type: study-desk",
+        "---",
+        "",
+        f"# {course}",
+        "",
+        "## Course Resources",
+        "",
+    ]
+    if has_syllabus:
+        idx_lines.append("- [[Syllabus]]")
+    if has_modules:
+        idx_lines.append("- [[Modules]]")
+    for nf in recent_notes:
+        stem = nf[:-3]
+        idx_lines.append(f"- [[Notes/{stem}|{stem}]]")
+    if not has_syllabus and not has_modules and not recent_notes:
+        idx_lines.append("- _(Import a syllabus with `S` in `course` or `canvas-sync --import-syllabus`)_")
+
+    sorted_evs = sorted(
+        c_events,
+        key=lambda e: (e["due_epoch"] if e["due_epoch"] is not None else 9999999999, e["title"].lower()),
+    )
+    exams = [e for e in sorted_evs if e.get("kind") == "exam"]
+    assigns = [e for e in sorted_evs if e.get("kind") != "exam"]
+
+    idx_lines.extend(["", "## Quizzes & Exams", ""])
+    if exams:
+        for ev in exams:
+            due_txt = ev["due_iso"] or "TBD"
+            idx_lines.append(f"- [[Assignments/{ev['slug']}|{ev['title']}]] — `{due_txt}`")
+    else:
+        idx_lines.append("- _(None)_")
+
+    idx_lines.extend(["", "## Assignments", ""])
+    if assigns:
+        for ev in assigns:
+            due_txt = ev["due_iso"] or "TBD"
+            idx_lines.append(f"- [[Assignments/{ev['slug']}|{ev['title']}]] — `{due_txt}`")
+    else:
+        idx_lines.append("- _(None)_")
+
+    idx_content = "\n".join(idx_lines).rstrip() + "\n\n" + notes
+    if dry_run:
+        return True
+    return atomic_write_if_changed(index_path, idx_content)
+
+
+def write_vault_files(
+    events: List[Dict[str, Any]],
+    vault_dir: str,
+    dry_run: bool = False,
+) -> Tuple[int, int]:
+    """Write Assignments/<slug>.md and Index.md per course. Returns (files_written, courses_touched)."""
+    assign_unique_slugs(events)
+    by_course: Dict[str, List[Dict[str, Any]]] = {}
+    for ev in events:
+        by_course.setdefault(ev["course"], []).append(ev)
+
+    files_written = 0
+    for course, c_events in sorted(by_course.items()):
+        course_dir = os.path.join(vault_dir, course)
+        assign_dir = os.path.join(course_dir, "Assignments")
+        if not dry_run:
+            ensure_course_dirs(course_dir)
+
+        for ev in c_events:
+            md_path = os.path.join(assign_dir, f"{ev['slug']}.md")
+            notes = preserve_notes_section(md_path)
+            due_display = ev["due_iso"] or "TBD"
+            meta_lines = [f"**Course:** {course}  ", f"**Due:** {due_display}  "]
+            if ev["url"]:
+                meta_lines.append(f"**Canvas:** [{ev['url']}]({ev['url']})")
+            body = ev["body_md"] or "_No assignment description provided in calendar feed._"
+
+            content = (
+                "---\n"
+                f"course: {yaml_scalar(course)}\n"
+                f"kind: {yaml_scalar(ev['kind'])}\n"
+                f"due: {yaml_scalar(ev['due_iso'])}\n"
+                f"uid: {yaml_scalar(ev['uid'])}\n"
+                f"url: {yaml_scalar(ev['url'])}\n"
+                "---\n\n"
+                f"# {ev['title']}\n\n"
+                + "\n".join(meta_lines)
+                + "\n\n---\n\n"
+                + body
+                + "\n\n"
+                + notes
+            )
+            if dry_run:
+                files_written += 1
+            elif atomic_write_if_changed(md_path, content):
+                files_written += 1
+
+        if write_course_index(course, course_dir, c_events, dry_run=dry_run):
+            files_written += 1
+
+    return files_written, len(by_course)
+
+
+# ==============================================================================
+# 5B. SYLLABUS IMPORT & END-OF-SEMESTER ARCHIVE
+# ==============================================================================
+def _clean_extracted_text(raw_text: str) -> str:
+    txt = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    txt = txt.replace("\x0c", "\n\n---\n\n")
+    lines = [ln.rstrip() for ln in txt.splitlines()]
+    cleaned = "\n".join(lines)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned
+
+
+def _extract_pdf_text_fallback(pdf_path: str) -> str:
+    """Pure-Python minimal fallback to extract literal text runs from uncompressed PDFs."""
+    try:
+        with open(pdf_path, "rb") as f:
+            data = f.read()
+        chunks: List[str] = []
+        for m in re.finditer(rb"\(([^()\\]{2,200}(?:\\.[^()\\]{0,200})*)\)\s*(?:Tj|')", data):
+            raw = m.group(1)
+            raw = raw.replace(rb"\(", b"(").replace(rb"\)", b")").replace(rb"\\", b"\\")
+            decoded = raw.decode("latin-1", errors="ignore").strip()
+            if decoded and any(c.isalnum() for c in decoded):
+                chunks.append(decoded)
+        return "\n".join(chunks)
+    except OSError:
+        return ""
+
+
+def extract_document_to_markdown(src_path: str) -> str:
+    ext = os.path.splitext(src_path)[1].lower()
+    if ext in (".md", ".markdown", ".txt"):
+        with open(src_path, "r", encoding="utf-8", errors="replace") as f:
+            raw = f.read()
+        if ext in (".md", ".markdown") and raw.startswith("---\n"):
+            end = raw.find("\n---\n", 4)
+            if end != -1:
+                raw = raw[end + 5:]
+        return _clean_extracted_text(raw)
+
+    if ext == ".pdf":
+        if os.path.isfile(PDFTOTEXT_BIN) and os.access(PDFTOTEXT_BIN, os.X_OK):
+            try:
+                res = subprocess.run(
+                    [PDFTOTEXT_BIN, "-layout", src_path, "-"],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    return _clean_extracted_text(res.stdout)
+            except Exception:
+                pass
+        if os.path.isfile(MDLS_BIN) and os.access(MDLS_BIN, os.X_OK):
+            try:
+                res = subprocess.run(
+                    [MDLS_BIN, "-raw", "-name", "kMDItemTextContent", src_path],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                out = res.stdout.strip()
+                if res.returncode == 0 and out and out != "(null)":
+                    return _clean_extracted_text(out)
+            except Exception:
+                pass
+        fb = _extract_pdf_text_fallback(src_path)
+        if fb.strip():
+            return _clean_extracted_text(fb)
+        return "_PDF imported to `Files/`. Text extraction yielded no readable text (possibly scanned PDF)._"
+
+    if ext in (".html", ".htm"):
+        with open(src_path, "r", encoding="utf-8", errors="replace") as f:
+            return html_to_markdown(f.read())
+
+    if os.path.isfile(TEXTUTIL_BIN) and os.access(TEXTUTIL_BIN, os.X_OK):
+        try:
+            res = subprocess.run(
+                [TEXTUTIL_BIN, "-convert", "txt", "-stdout", src_path],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return _clean_extracted_text(res.stdout)
+        except Exception:
+            pass
+
+    with open(src_path, "r", encoding="utf-8", errors="replace") as f:
+        return _clean_extracted_text(f.read())
+
+
+def _patch_index_with_syllabus(course: str, course_dir: str) -> None:
+    index_path = os.path.join(course_dir, "Index.md")
+    if not os.path.isfile(index_path):
+        write_course_index(course, course_dir, [], dry_run=False)
+        return
+    with open(index_path, "r", encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    if "[[Syllabus]]" in text:
+        return
+    if "## Course Resources" in text:
+        updated = text.replace("## Course Resources\n\n", "## Course Resources\n\n- [[Syllabus]]\n", 1)
+        updated = updated.replace(
+            "- _(Import a syllabus with `S` in `course` or `canvas-sync --import-syllabus`)_\n", ""
+        )
+        updated = updated.replace(
+            "- _(Add `Syllabus.md` or set `CANVAS_API_TOKEN` for modules/syllabus)_\n", ""
+        )
+        atomic_write_if_changed(index_path, updated)
+
+
+def import_syllabus(
+    course_input: str,
+    file_input: str,
+    vault_dir: str,
+    dry_run: bool = False,
+) -> int:
+    src_path = clean_input_path(file_input)
+    if not os.path.isfile(src_path):
+        print(f"canvas-sync: syllabus file not found: {src_path}", file=sys.stderr)
+        return 1
+
+    course = resolve_existing_course_dir(vault_dir, course_input)
+    course_dir = os.path.join(vault_dir, course)
+    files_dir = os.path.join(course_dir, "Files")
+    basename = os.path.basename(src_path)
+    dst_file = os.path.join(files_dir, basename)
+    syl_path = os.path.join(course_dir, "Syllabus.md")
+
+    extracted = extract_document_to_markdown(src_path)
+    notes = preserve_notes_section(syl_path)
+    today_str = datetime.date.today().isoformat()
+
+    content = (
+        "---\n"
+        f"course: {yaml_scalar(course)}\n"
+        f"title: {yaml_scalar(course + ' Syllabus')}\n"
+        f"source_file: {yaml_scalar('Files/' + basename)}\n"
+        f"imported: {yaml_scalar(today_str)}\n"
+        "---\n\n"
+        f"# {course} Syllabus\n\n"
+        f"**Source:** [[Files/{basename}]]  \n"
+        f"**Imported:** {today_str}\n\n"
+        "---\n\n"
+        f"{extracted}\n\n"
+        f"{notes}"
+    )
+
+    if dry_run:
+        print(f"[DRY RUN] Would import {basename} -> {syl_path} (original -> {dst_file})")
+        return 0
+
+    ensure_course_dirs(course_dir)
+    if os.path.abspath(src_path) != os.path.abspath(dst_file):
+        shutil.copy2(src_path, dst_file)
+    atomic_write_if_changed(syl_path, content)
+    try:
+        os.chmod(syl_path, 0o444)  # finalized syllabus: read-only in the Course Hub
+    except OSError:
+        pass
+    _patch_index_with_syllabus(course, course_dir)
+    print(f"Imported syllabus for {course}: {basename} -> Syllabus.md (+ Files/{basename})")
+    return 0
+
+
+def default_term_label() -> str:
+    today = datetime.date.today()
+    if today.month >= 8:
+        sem = "Fall"
+    elif today.month >= 6:
+        sem = "Summer"
+    else:
+        sem = "Spring"
+    return f"{today.year}-{sem}"
+
+
+def strip_assignment_links_from_markdown(text: str) -> str:
+    """Strip dangling `[[Assignments/...]]` links from archived notes."""
+    cleaned = re.sub(
+        r"(?m)^[ \t]*[-*][ \t]*\[\[Assignments/[^\]]+\]\][ \t]*(?:\r?\n)?",
+        "",
+        text,
+    )
+    cleaned = re.sub(r"\[\[Assignments/[^\]|]+\|([^\]]+)\]\]", r"\1", cleaned)
+    cleaned = re.sub(r"[ \t]*\[\[Assignments/[^\]]+\]\]", "", cleaned)
+    cleaned = re.sub(r"(?m)^## Linked Assignments[ \t]*\n+(?=(?:## |\Z))", "", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).rstrip()
+    return (cleaned + "\n") if cleaned else ""
+
+
+def archive_course(
+    course_input: str,
+    term_label: str,
+    vault_dir: str,
+    db_path: str,
+    dry_run: bool = False,
+) -> int:
+    course = resolve_existing_course_dir(vault_dir, course_input)
+    course_dir = os.path.join(vault_dir, course)
+    if not os.path.isdir(course_dir):
+        print(f"canvas-sync: course folder not found: {course_dir}", file=sys.stderr)
+        return 1
+
+    term = re.sub(r"[^A-Za-z0-9_-]+", "-", (term_label or default_term_label()).strip()).strip("-") or default_term_label()
+    vault_parent = os.path.dirname(os.path.abspath(vault_dir))
+    archive_dir = os.path.join(vault_parent, "Archive", term, course)
+
+    if dry_run:
+        print(f"[DRY RUN] Would archive {course_dir} -> {archive_dir} and purge {course} from {db_path}")
+        return 0
+
+    os.makedirs(archive_dir, exist_ok=True)
+    moved_items: List[str] = []
+
+    for item_name in ("Notes", "Syllabus.md", "Modules.md", "Index.md", "Files"):
+        src = os.path.join(course_dir, item_name)
+        if not os.path.exists(src):
+            continue
+        if item_name == "Files" and os.path.isdir(src) and not os.listdir(src):
+            continue
+        dst = os.path.join(archive_dir, item_name)
+        if os.path.isdir(src):
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+            shutil.rmtree(src)
+        else:
+            shutil.move(src, dst)
+        moved_items.append(item_name)
+
+    shutil.rmtree(course_dir, ignore_errors=True)
+
+    # Strip [[Assignments/...]] links from archived notes since Assignments/ is not archived
+    archived_notes_dir = os.path.join(archive_dir, "Notes")
+    if os.path.isdir(archived_notes_dir):
+        for root, _dirs, files in os.walk(archived_notes_dir):
+            for fn in files:
+                if not fn.endswith(".md") or fn.startswith("."):
+                    continue
+                npath = os.path.join(root, fn)
+                try:
+                    with open(npath, "r", encoding="utf-8", errors="replace") as f:
+                        orig = f.read()
+                    stripped = strip_assignment_links_from_markdown(orig)
+                    if stripped != orig:
+                        atomic_write_if_changed(npath, stripped)
+                except OSError:
+                    pass
+
+    deleted_tasks = 0
+    if os.path.isfile(db_path):
+        conn = sqlite3.connect(db_path, timeout=5.0)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        try:
+            with conn:
+                has_links = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='canvas_links'"
+                ).fetchone()
+                linked_ids: List[int] = []
+                if has_links:
+                    linked_ids = [
+                        int(r[0])
+                        for r in conn.execute(
+                            "SELECT task_id FROM canvas_links WHERE LOWER(course) = LOWER(?)",
+                            (course,),
+                        ).fetchall()
+                    ]
+                    conn.execute(
+                        "DELETE FROM canvas_links WHERE LOWER(course) = LOWER(?)",
+                        (course,),
+                    )
+                if linked_ids:
+                    placeholders = ",".join("?" for _ in linked_ids)
+                    cur = conn.execute(
+                        f"DELETE FROM tasks WHERE id IN ({placeholders}) OR LOWER(tag) = LOWER(?)",
+                        (*linked_ids, course),
+                    )
+                else:
+                    cur = conn.execute(
+                        "DELETE FROM tasks WHERE LOWER(tag) = LOWER(?)",
+                        (course,),
+                    )
+                deleted_tasks = cur.rowcount or 0
+        finally:
+            conn.close()
+
+        notify_bar_and_reminders(sync_reminders=False)
+
+    moved_desc = ", ".join(moved_items) if moved_items else "empty"
+    print(f"Archived {course} -> Archive/{term}/{course} ({moved_desc}); removed {deleted_tasks} task(s)")
+    return 0
+
+
+# ==============================================================================
+# 6. TODOS.DB UPSERT + SKETCHYBAR / APPLE REMINDERS SYNC
+# ==============================================================================
+def ensure_todo_schema(conn: sqlite3.Connection) -> None:
+    with conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                parent_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                completed INTEGER NOT NULL DEFAULT 0,
+                due_epoch INTEGER,
+                has_time INTEGER NOT NULL DEFAULT 0,
+                est_mins INTEGER,
+                spent_mins INTEGER NOT NULL DEFAULT 0,
+                priority INTEGER NOT NULL DEFAULT 0,
+                tag TEXT NOT NULL DEFAULT '',
+                recur TEXT NOT NULL DEFAULT '',
+                collapsed INTEGER NOT NULL DEFAULT 0,
+                position INTEGER NOT NULL DEFAULT 0,
+                reminder_uuid TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS canvas_links (
+                uid TEXT PRIMARY KEY,
+                task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                course TEXT NOT NULL,
+                slug TEXT NOT NULL,
+                url TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
+            );
+            """
+        )
+
+
+def upsert_todos(
+    events: List[Dict[str, Any]],
+    db_path: str,
+    include_past: bool = False,
+    dry_run: bool = False,
+) -> Dict[str, int]:
+    stats = {"inserted": 0, "updated": 0, "skipped_done": 0, "skipped_past": 0, "unchanged": 0}
+    now = int(time.time())
+    past_cutoff = now - PAST_CUTOFF_DAYS * 86400
+
+    if dry_run and not os.path.exists(db_path):
+        for ev in events:
+            if not include_past and ev["due_epoch"] is not None and ev["due_epoch"] < past_cutoff:
+                stats["skipped_past"] += 1
+            else:
+                stats["inserted"] += 1
+        return stats
+
+    os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    ensure_todo_schema(conn)
+
+    try:
+        for ev in events:
+            course = ev["course"]
+            task_title = f"{course}: {ev['title']}"
+            uid = ev["uid"]
+
+            # 1. Lookup by Canvas UID link
+            link_row = conn.execute(
+                "SELECT task_id FROM canvas_links WHERE uid = ?", (uid,)
+            ).fetchone()
+            task_row = None
+            if link_row:
+                task_row = conn.execute(
+                    "SELECT * FROM tasks WHERE id = ?", (link_row["task_id"],)
+                ).fetchone()
+
+            # 2. Fallback lookup by (title, tag) for pre-existing or unlinked tasks
+            if task_row is None:
+                task_row = conn.execute(
+                    """
+                    SELECT * FROM tasks
+                    WHERE parent_id IS NULL
+                      AND LOWER(tag) = LOWER(?)
+                      AND (LOWER(title) = LOWER(?) OR LOWER(title) = LOWER(?))
+                    ORDER BY id ASC LIMIT 1
+                    """,
+                    (course, task_title, ev["title"]),
+                ).fetchone()
+
+            if task_row is not None:
+                # Never resurrect already-completed tasks
+                if int(task_row["completed"]) == 1:
+                    stats["skipped_done"] += 1
+                    if not dry_run:
+                        with conn:
+                            conn.execute(
+                                """
+                                INSERT INTO canvas_links (uid, task_id, course, slug, url, updated_at)
+                                VALUES (?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(uid) DO UPDATE SET
+                                    task_id = excluded.task_id,
+                                    course = excluded.course,
+                                    slug = excluded.slug,
+                                    url = excluded.url,
+                                    updated_at = excluded.updated_at
+                                """,
+                                (uid, task_row["id"], course, ev["slug"], ev["url"], now),
+                            )
+                    continue
+
+                needs_update = (
+                    task_row["title"] != task_title
+                    or task_row["due_epoch"] != ev["due_epoch"]
+                    or int(task_row["has_time"]) != int(ev["has_time"])
+                    or task_row["tag"] != course
+                )
+                if needs_update:
+                    stats["updated"] += 1
+                    if not dry_run:
+                        with conn:
+                            conn.execute(
+                                """
+                                UPDATE tasks
+                                SET title = ?, due_epoch = ?, has_time = ?, tag = ?, updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (task_title, ev["due_epoch"], ev["has_time"], course, now, task_row["id"]),
+                            )
+                            conn.execute(
+                                """
+                                INSERT INTO canvas_links (uid, task_id, course, slug, url, updated_at)
+                                VALUES (?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(uid) DO UPDATE SET
+                                    task_id = excluded.task_id,
+                                    course = excluded.course,
+                                    slug = excluded.slug,
+                                    url = excluded.url,
+                                    updated_at = excluded.updated_at
+                                """,
+                                (uid, task_row["id"], course, ev["slug"], ev["url"], now),
+                            )
+                else:
+                    stats["unchanged"] += 1
+                    if not dry_run and link_row is None:
+                        with conn:
+                            conn.execute(
+                                """
+                                INSERT OR REPLACE INTO canvas_links (uid, task_id, course, slug, url, updated_at)
+                                VALUES (?, ?, ?, ?, ?, ?)
+                                """,
+                                (uid, task_row["id"], course, ev["slug"], ev["url"], now),
+                            )
+                continue
+
+            # Brand-new task: filter out >14 days past unless --include-past
+            if not include_past and ev["due_epoch"] is not None and ev["due_epoch"] < past_cutoff:
+                stats["skipped_past"] += 1
+                continue
+
+            stats["inserted"] += 1
+            if not dry_run:
+                with conn:
+                    pos_row = conn.execute(
+                        "SELECT COALESCE(MAX(position), 0) + 10 FROM tasks WHERE parent_id IS NULL"
+                    ).fetchone()
+                    pos = int(pos_row[0]) if pos_row else 10
+                    cur = conn.execute(
+                        """
+                        INSERT INTO tasks (
+                            parent_id, title, completed, due_epoch, has_time, est_mins,
+                            spent_mins, priority, tag, recur, collapsed, position,
+                            reminder_uuid, created_at, updated_at
+                        ) VALUES (NULL, ?, 0, ?, ?, NULL, 0, 0, ?, '', 0, ?, NULL, ?, ?)
+                        """,
+                        (task_title, ev["due_epoch"], ev["has_time"], course, pos, now, now),
+                    )
+                    tid = int(cur.lastrowid)
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO canvas_links (uid, task_id, course, slug, url, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (uid, tid, course, ev["slug"], ev["url"], now),
+                    )
+    finally:
+        conn.close()
+
+    return stats
+
+
+def notify_bar_and_reminders(sync_reminders: bool = True) -> None:
+    if os.path.exists(SKETCHYBAR_BIN):
+        try:
+            subprocess.run(
+                [SKETCHYBAR_BIN, "--trigger", "todo_updated"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+        except Exception:
+            pass
+
+    if sync_reminders:
+        for todo_bin in TODO_CANDIDATES:
+            if os.path.isfile(todo_bin) and os.access(todo_bin, os.X_OK):
+                try:
+                    subprocess.run(
+                        [todo_bin, "sync"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=15,
+                    )
+                except Exception:
+                    pass
+                break
+
+
+# ==============================================================================
+# 7. CLI ENTRYPOINT
+# ==============================================================================
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="canvas-sync",
+        description="Sync ASU Canvas .ics feed (+ optional REST API) to Obsidian & todos.db",
+    )
+    parser.add_argument("--init", action="store_true", help="Create ~/.config/canvas-sync/config.env (chmod 600)")
+    parser.add_argument("--import-syllabus", nargs=2, metavar=("COURSE", "FILE_PATH"), help="Import .md/.txt/.pdf syllabus into course Files/ & Syllabus.md")
+    parser.add_argument("--archive", metavar="COURSE", help="Archive course Notes/Syllabus/Index to ~/vault/Archive/<term>/<Course>/ and purge todos")
+    parser.add_argument("--term", default="", help="Term label for --archive (default: current YYYY-Term)")
+    parser.add_argument("--config", default=DEFAULT_CONFIG_PATH, help="Path to config.env")
+    parser.add_argument("--ics-file", default="", help="Read .ics from a local file instead of fetching CANVAS_ICS_URL")
+    parser.add_argument("--vault-dir", default="", help="Override Obsidian Classes directory")
+    parser.add_argument("--db-path", default="", help="Override todos.db SQLite path")
+    parser.add_argument("--include-past", action="store_true", help="Also insert assignments due >14 days ago into todos.db")
+    parser.add_argument("--no-reminders", action="store_true", help="Skip Apple Reminders sync (todo sync)")
+    parser.add_argument("--dry-run", action="store_true", help="Parse and preview changes without writing files or DB")
+    parser.add_argument("--quiet", action="store_true", help="Print a single compact summary line")
+    args = parser.parse_args(argv)
+
+    config_path = os.path.expanduser(args.config)
+    if args.init:
+        return init_config(config_path)
+
+    cfg = load_env_config(config_path)
+    vault_dir = os.path.expanduser(args.vault_dir or cfg.get("STUDY_DESK_VAULT_DIR") or cfg.get("COURSE_VAULT_DIR") or DEFAULT_VAULT_DIR)
+    db_path = os.path.expanduser(args.db_path or cfg.get("TODO_DB_PATH") or DEFAULT_DB_PATH)
+
+    if args.import_syllabus:
+        return import_syllabus(
+            args.import_syllabus[0],
+            args.import_syllabus[1],
+            vault_dir=vault_dir,
+            dry_run=args.dry_run,
+        )
+
+    if args.archive:
+        return archive_course(
+            args.archive,
+            term_label=args.term,
+            vault_dir=vault_dir,
+            db_path=db_path,
+            dry_run=args.dry_run,
+        )
+
+    ics_url = os.environ.get("CANVAS_ICS_URL") or cfg.get("CANVAS_ICS_URL", "")
+    base_url = os.environ.get("CANVAS_BASE_URL") or cfg.get("CANVAS_BASE_URL", "")
+    api_token = os.environ.get("CANVAS_API_TOKEN") or cfg.get("CANVAS_API_TOKEN", "")
+    aliases = parse_course_aliases(
+        os.environ.get("COURSE_ALIASES") or cfg.get("COURSE_ALIASES", "")
+    )
+
+    if args.ics_file:
+        ics_path = os.path.expanduser(args.ics_file)
+        if not os.path.isfile(ics_path):
+            print(f"canvas-sync: ICS file not found: {ics_path}", file=sys.stderr)
+            return 1
+        with open(ics_path, "r", encoding="utf-8", errors="replace") as f:
+            ics_text = f.read()
+    else:
+        if not ics_url:
+            print(
+                f"canvas-sync: CANVAS_ICS_URL is not set. Run `canvas-sync --init` and edit {config_path}",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            req = urllib.request.Request(ics_url, headers={"User-Agent": "canvas-sync/1.0"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                ics_text = resp.read().decode("utf-8", errors="replace")
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            print(f"canvas-sync: failed to fetch ICS feed: {exc}", file=sys.stderr)
+            return 1
+
+    events = parse_ics_events(ics_text, aliases=aliases)
+    files_written, courses_count = write_vault_files(events, vault_dir, dry_run=args.dry_run)
+
+    api_written = 0
+    api_warnings: List[str] = []
+    if base_url and api_token and not args.ics_file:
+        api_written, api_warnings = sync_canvas_api_enrichment(
+            base_url, api_token, vault_dir, dry_run=args.dry_run, aliases=aliases
+        )
+
+    db_stats = upsert_todos(
+        events,
+        db_path,
+        include_past=args.include_past,
+        dry_run=args.dry_run,
+    )
+
+    if not args.dry_run and (db_stats["inserted"] > 0 or db_stats["updated"] > 0):
+        notify_bar_and_reminders(sync_reminders=not args.no_reminders)
+
+    total_files = files_written + api_written
+    prefix = "[DRY RUN] " if args.dry_run else ""
+    summary = (
+        f"{prefix}Synced {len(events)} events across {courses_count} course(s): "
+        f"+{db_stats['inserted']} new, ~{db_stats['updated']} updated, "
+        f"{db_stats['skipped_past']} past skipped, {total_files} vault file(s) written"
+    )
+    print(summary)
+    if not args.quiet:
+        for w in api_warnings:
+            print(f"warning: {w}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

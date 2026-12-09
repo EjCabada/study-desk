@@ -1,0 +1,3981 @@
+#!/usr/bin/env python3
+# @subsystem: courses
+# @triggers: cli (vault-ask), course TUI (a / Q)
+# @reads: ~/.config/canvas-sync/config.env, ~/vault/*, ~/vault/Classes/*, ~/vault/Concepts/*, ~/.local/share/todo-tui/todos.db
+# @writes: ~/.cache/vault-ask/embeddings.db (optional embedding cache), ~/vault/Classes/<Course>/Notes/*-summary.md (cached summaries)
+# @calls: mlx_lm.server, ollama, web (optional --web / /web)
+"""
+vault-ask — Zero-Daemon, Ultra-Lightweight Local Vault RAG & Active-Recall Quiz CLI
+=================================================================================
+Pure Python 3 stdlib BM25 + frontmatter/heading retrieval across ~/vault/Classes/
+and ~/vault/Concepts/, paired with native on-demand MLX (mlx_lm.server) or
+Ollama (OLLAMA_KEEP_ALIVE=2m) so minimal idle RAM is consumed after exiting.
+"""
+
+from __future__ import annotations
+
+import argparse
+import array
+from collections import Counter
+from dataclasses import dataclass, field
+import datetime
+import hashlib
+import html
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+DEFAULT_CONFIG_PATH = os.path.expanduser("~/.config/canvas-sync/config.env")
+DEFAULT_VAULT_DIR = os.path.expanduser("~/vault/Classes")
+DEFAULT_CONCEPTS_DIR = os.path.expanduser("~/vault/Concepts")
+DEFAULT_DB_PATH = os.path.expanduser("~/.local/share/todo-tui/todos.db")
+DEFAULT_MLX_MODEL = "mlx-community/Qwen3.5-4B-4bit"
+DEFAULT_OLLAMA_MODEL = "qwen2.5:7b"
+DEFAULT_MODEL = DEFAULT_MLX_MODEL
+DEFAULT_EMBED_MODEL = "nomic-embed-text"
+DEFAULT_EMBED_CACHE = os.path.expanduser("~/.cache/vault-ask/embeddings.db")
+DEFAULT_KEEP_ALIVE = "2m"
+DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
+DEFAULT_MLX_PORT = 11435
+DEFAULT_MLX_CACHE_BYTES = 536870912
+DEFAULT_IDLE_TIMEOUT = 180
+DEFAULT_MLX_VENV_BIN = os.path.expanduser("~/.local/share/study-tui-venv/bin/mlx_lm.server")
+WARM_STATE_PATH = os.path.join(tempfile.gettempdir(), f"vault-ask-warm.{os.getuid()}.json")
+MLX_LOG_PATH = os.path.join(tempfile.gettempdir(), f"vault-ask-mlx.{os.getuid()}.log")
+MAX_FOCUS_WORDS = 12000
+CHUNK_TARGET_WORDS = 350
+CHUNK_OVERLAP_WORDS = 60
+MAP_REDUCE_WORD_THRESHOLD = 2000
+MAP_SECTION_WORDS = 700
+MAP_OVERLAP_WORDS = 100
+WEB_USER_AGENT = "vault-ask/1.0 (local study CLI)"
+PROGRESS_QUERY_RE = re.compile(
+    r"\b(due|deadline|deadlines|upcoming|completed|finished|progress|behind|next|todo|todos|study\s+plan)\b",
+    re.IGNORECASE,
+)
+
+GROUNDED_RULES = (
+    "STRICT GROUNDING RULES:\n"
+    "- Rely EXCLUSIVELY on the provided document/excerpts (plus Web Context only when supplied).\n"
+    "- NEVER extrapolate or substitute outside media franchises, books, TV shows, or historical facts "
+    "when encountering a likely speech-to-text (ASR) proper-noun typo (for example, never inject Game of Thrones "
+    "or unrelated lore if 'Daenerys' appears inside a discussion of The Dresden Files).\n"
+    "- NEVER mix course grading, exam weight, or syllabus policies into lecture or note summaries unless "
+    "the user explicitly asks about the syllabus or grading.\n"
+    "- If the provided text does not contain enough information, state clearly what is missing instead of guessing."
+)
+
+SUMMARY_INTENT_RE = re.compile(
+    r"\b(summarize|summarise|summary|main\s+points|overview|key\s+takeaways|takeaways|"
+    r"outline|tl;?dr|recap|break\s+down|key\s+points)\b",
+    re.IGNORECASE,
+)
+
+STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by",
+    "can", "could", "did", "do", "does", "doing", "done", "for", "from", "had",
+    "has", "have", "having", "he", "her", "here", "hers", "him", "his", "how",
+    "if", "in", "into", "is", "it", "its", "just", "me", "more", "most", "my",
+    "no", "nor", "not", "now", "of", "on", "only", "or", "other", "our", "out",
+    "over", "own", "same", "she", "should", "so", "some", "such", "than", "that",
+    "the", "their", "theirs", "them", "then", "there", "these", "they", "this",
+    "those", "through", "to", "too", "under", "up", "very", "was", "we", "were",
+    "what", "when", "where", "which", "while", "who", "whom", "why", "will",
+    "with", "would", "you", "your", "yours",
+})
+
+SYLLABUS_QUERY_TERMS = frozenset({
+    "syllabus", "grade", "grades", "grading", "policy", "policies", "exam",
+    "exams", "midterm", "final", "schedule", "office", "professor", "instructor",
+    "late", "attendance", "participation", "points", "weight", "weights",
+})
+
+TOKEN_RE = re.compile(r"[a-z0-9]+")
+HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
+SEPARATOR_RE = re.compile(r"^={5,}\s*$")
+TRANSCRIPT_HEADER_RE = re.compile(r"^#\s*(Transcript|Source|Course|Date)\s*:\s*(.*)$", re.IGNORECASE)
+
+if sys.stdout.isatty():
+    C_RESET = "\033[0m"
+    C_BOLD = "\033[1m"
+    C_DIM = "\033[2m"
+    C_CYAN = "\033[1;36m"
+    C_GREEN = "\033[1;32m"
+    C_YELLOW = "\033[1;33m"
+    C_RED = "\033[1;31m"
+    C_MAGENTA = "\033[1;35m"
+else:
+    C_RESET = C_BOLD = C_DIM = C_CYAN = C_GREEN = C_YELLOW = C_RED = C_MAGENTA = ""
+
+
+def _gui_env(keep_alive: str = DEFAULT_KEEP_ALIVE) -> Dict[str, str]:
+    env = os.environ.copy()
+    extra = f"{os.path.expanduser('~/.local/bin')}:/opt/homebrew/bin"
+    cur = env.get("PATH", "/usr/bin:/bin")
+    if extra not in cur:
+        env["PATH"] = f"{extra}:{cur}"
+    env.setdefault("OLLAMA_KEEP_ALIVE", keep_alive)
+    return env
+
+
+def normalize_ollama_host(raw_host: Optional[str]) -> str:
+    """Normalize OLLAMA_HOST (e.g., '127.0.0.1' -> 'http://127.0.0.1:11434')."""
+    s = (raw_host or "").strip()
+    if not s:
+        return DEFAULT_OLLAMA_HOST
+    if "://" not in s:
+        s = f"http://{s}"
+    parsed = urllib.parse.urlsplit(s)
+    scheme = parsed.scheme or "http"
+    hostname = parsed.hostname or "127.0.0.1"
+    if hostname in ("0.0.0.0", "::", "*"):
+        hostname = "127.0.0.1"
+    try:
+        port = parsed.port or 11434
+    except ValueError:
+        port = 11434
+    return f"{scheme}://{hostname}:{port}"
+
+
+def load_env_config(config_path: str) -> Dict[str, str]:
+    cfg: Dict[str, str] = {}
+    if not config_path or not os.path.isfile(config_path):
+        return cfg
+    try:
+        with open(config_path, "r", encoding="utf-8", errors="replace") as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                if "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                    val = val[1:-1]
+                if key:
+                    cfg[key] = val
+    except OSError:
+        pass
+    return cfg
+
+
+def resolve_mlx_server_bin() -> Optional[str]:
+    """Locate mlx_lm.server preferring isolated study-tui venv over PATH."""
+    override = os.environ.get("VAULT_ASK_MLX_SERVER_BIN", "").strip()
+    if override:
+        exp = os.path.expanduser(override)
+        if os.path.isfile(exp) and os.access(exp, os.X_OK):
+            return exp
+    venv_bin = os.path.expanduser(DEFAULT_MLX_VENV_BIN)
+    if os.path.isfile(venv_bin) and os.access(venv_bin, os.X_OK):
+        return venv_bin
+    env = _gui_env()
+    found = shutil.which("mlx_lm.server", path=env.get("PATH", ""))
+    if found:
+        return found
+    local_bin = os.path.expanduser("~/.local/bin/mlx_lm.server")
+    if os.path.isfile(local_bin) and os.access(local_bin, os.X_OK):
+        return local_bin
+    return None
+
+
+def is_hf_model_cached(model_id: str) -> bool:
+    """Return True if model_id is a populated local dir or cached in Hugging Face hub."""
+    if not model_id:
+        return False
+    local_dir = os.path.expanduser(model_id)
+    if os.path.isdir(local_dir):
+        try:
+            return any(os.scandir(local_dir))
+        except OSError:
+            return False
+    if "/" not in model_id:
+        return False
+    hf_home = os.path.expanduser(os.environ.get("HF_HOME") or "~/.cache/huggingface")
+    repo_dir = os.path.join(hf_home, "hub", "models--" + model_id.replace("/", "--"), "snapshots")
+    if not os.path.isdir(repo_dir):
+        return False
+    try:
+        for entry in os.scandir(repo_dir):
+            if entry.is_dir() and any(os.scandir(entry.path)):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def strip_think_blocks(text: str) -> str:
+    """Remove <think>...</think> reasoning sections cleanly."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    return cleaned.strip()
+
+
+class _ThinkStreamFilter:
+    """Incremental streaming filter that strips <think>...</think> blocks when disabled."""
+
+    _OPEN = "<think>"
+    _CLOSE = "</think>"
+
+    def __init__(self, allow_thinking: bool = False) -> None:
+        self.allow_thinking = bool(allow_thinking)
+        self._buf = ""
+        self._inside = False
+
+    def feed(self, tok: str) -> str:
+        if not tok:
+            return ""
+        if self.allow_thinking:
+            return tok
+        self._buf += tok
+        out: List[str] = []
+        while self._buf:
+            low = self._buf.lower()
+            if self._inside:
+                idx = low.find(self._CLOSE)
+                if idx != -1:
+                    self._buf = self._buf[idx + len(self._CLOSE) :]
+                    self._inside = False
+                    # Trim single leading newline after </think>
+                    if self._buf.startswith("\n\n"):
+                        self._buf = self._buf[2:]
+                    elif self._buf.startswith("\n"):
+                        self._buf = self._buf[1:]
+                    continue
+                keep = len(self._CLOSE) - 1
+                if len(self._buf) > keep:
+                    self._buf = self._buf[-keep:]
+                break
+            else:
+                idx = low.find(self._OPEN)
+                if idx != -1:
+                    if idx > 0:
+                        out.append(self._buf[:idx])
+                    self._buf = self._buf[idx + len(self._OPEN) :]
+                    self._inside = True
+                    continue
+                # Hold trailing suffix that could be a partial "<think>" prefix
+                hold = 0
+                max_chk = min(len(low), len(self._OPEN) - 1)
+                for k in range(max_chk, 0, -1):
+                    if self._OPEN.startswith(low[-k:]):
+                        hold = k
+                        break
+                emit_len = len(self._buf) - hold
+                if emit_len > 0:
+                    out.append(self._buf[:emit_len])
+                    self._buf = self._buf[emit_len:]
+                break
+        return "".join(out)
+
+    def flush(self) -> str:
+        if self.allow_thinking:
+            return ""
+        rem = "" if self._inside else self._buf
+        self._buf = ""
+        return rem
+
+
+def _probe_http_json(url: str, timeout: float = 0.2) -> Optional[Dict[str, Any]]:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        obj = json.loads(raw) if raw.strip() else {}
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return None
+
+
+def read_warm_state(state_path: str = WARM_STATE_PATH) -> Dict[str, Any]:
+    if not state_path or not os.path.isfile(state_path):
+        return {}
+    try:
+        with open(state_path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def write_warm_state(data: Dict[str, Any], state_path: str = WARM_STATE_PATH) -> None:
+    try:
+        parent = os.path.dirname(state_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = f"{state_path}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, state_path)
+    except OSError:
+        pass
+
+
+def clear_warm_state(state_path: str = WARM_STATE_PATH) -> None:
+    try:
+        if os.path.exists(state_path):
+            os.remove(state_path)
+    except OSError:
+        pass
+
+
+def touch_warm_state(
+    backend: Optional[str] = None,
+    model: Optional[str] = None,
+    port: Optional[int] = None,
+    pid: Optional[int] = None,
+    downloading: Optional[bool] = None,
+    state_path: str = WARM_STATE_PATH,
+) -> None:
+    cur = read_warm_state(state_path)
+    if backend is not None:
+        cur["backend"] = backend
+    if model is not None:
+        cur["model"] = model
+    if port is not None:
+        cur["port"] = int(port)
+    if pid is not None:
+        cur["pid"] = int(pid)
+    if downloading is not None:
+        cur["downloading"] = bool(downloading)
+    cur["last_used"] = time.time()
+    write_warm_state(cur, state_path)
+
+
+def _pid_alive(pid: Optional[int]) -> bool:
+    if not pid or int(pid) <= 0:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def _stop_pid(pid: Optional[int]) -> None:
+    if not pid or int(pid) <= 0:
+        return
+    try:
+        os.kill(int(pid), signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.monotonic() + 2.5
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return
+        time.sleep(0.1)
+    try:
+        os.kill(int(pid), signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def resolve_runtime_settings(
+    cfg: Optional[Dict[str, str]] = None,
+    args_backend: Optional[str] = None,
+    args_model: Optional[str] = None,
+    args_thinking: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolve active backend (mlx|ollama), model, ports, cache budget, and thinking mode."""
+    cfg = cfg or {}
+    raw_backend = (
+        args_backend
+        or os.environ.get("VAULT_ASK_BACKEND")
+        or cfg.get("VAULT_ASK_BACKEND")
+        or "auto"
+    ).strip().lower()
+    if raw_backend not in ("auto", "mlx", "ollama"):
+        raw_backend = "auto"
+
+    mlx_bin = resolve_mlx_server_bin()
+    if raw_backend == "auto":
+        active_backend = "mlx" if mlx_bin else "ollama"
+    else:
+        active_backend = raw_backend
+
+    explicit_model = (
+        args_model
+        or os.environ.get("VAULT_ASK_MODEL")
+        or cfg.get("VAULT_ASK_MODEL")
+        or ""
+    ).strip()
+    ollama_fallback_model = (
+        os.environ.get("VAULT_ASK_OLLAMA_MODEL")
+        or cfg.get("VAULT_ASK_OLLAMA_MODEL")
+        or DEFAULT_OLLAMA_MODEL
+    ).strip()
+
+    if explicit_model:
+        model = explicit_model
+    elif active_backend == "mlx":
+        model = DEFAULT_MLX_MODEL
+    else:
+        model = ollama_fallback_model
+
+    raw_port = os.environ.get("VAULT_ASK_MLX_PORT") or cfg.get("VAULT_ASK_MLX_PORT") or str(DEFAULT_MLX_PORT)
+    try:
+        mlx_port = max(1024, min(65535, int(raw_port)))
+    except ValueError:
+        mlx_port = DEFAULT_MLX_PORT
+
+    raw_cache = (
+        os.environ.get("VAULT_ASK_MLX_CACHE_BYTES")
+        or cfg.get("VAULT_ASK_MLX_CACHE_BYTES")
+        or str(DEFAULT_MLX_CACHE_BYTES)
+    )
+    try:
+        mlx_cache_bytes = max(0, int(raw_cache))
+    except ValueError:
+        mlx_cache_bytes = DEFAULT_MLX_CACHE_BYTES
+
+    raw_think = (
+        args_thinking
+        or os.environ.get("VAULT_ASK_THINKING")
+        or cfg.get("VAULT_ASK_THINKING")
+        or "auto"
+    ).strip().lower()
+    if raw_think in ("1", "true", "yes", "on"):
+        thinking_mode = "on"
+    elif raw_think in ("0", "false", "no", "off"):
+        thinking_mode = "off"
+    else:
+        thinking_mode = "auto"
+
+    return {
+        "requested_backend": raw_backend,
+        "backend": active_backend,
+        "model": model,
+        "ollama_model": ollama_fallback_model,
+        "mlx_server_bin": mlx_bin,
+        "mlx_port": mlx_port,
+        "mlx_cache_bytes": mlx_cache_bytes,
+        "thinking": thinking_mode,
+        "keep_alive": (
+            os.environ.get("VAULT_ASK_KEEP_ALIVE")
+            or cfg.get("VAULT_ASK_KEEP_ALIVE")
+            or DEFAULT_KEEP_ALIVE
+        ),
+        "embed_model": (
+            os.environ.get("VAULT_ASK_EMBED_MODEL")
+            or cfg.get("VAULT_ASK_EMBED_MODEL")
+            or DEFAULT_EMBED_MODEL
+        ),
+    }
+
+
+def resolve_thinking_flag(setting: str, is_quiz: bool = False) -> bool:
+    s = (setting or "auto").strip().lower()
+    if s in ("on", "true", "1", "yes"):
+        return True
+    if s in ("off", "false", "0", "no"):
+        return False
+    return bool(is_quiz)
+
+
+def backend_status(
+    cfg: Optional[Dict[str, str]] = None,
+    model: Optional[str] = None,
+    backend: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Fast non-blocking status snapshot for TUI headers (never spawns servers)."""
+    rt = resolve_runtime_settings(cfg=cfg, args_backend=backend, args_model=model)
+    b = rt["backend"]
+    m = rt["model"]
+    state = read_warm_state()
+
+    if b == "mlx":
+        url = f"http://127.0.0.1:{rt['mlx_port']}/v1/models"
+        live = _probe_http_json(url, timeout=0.15) is not None
+        cached = is_hf_model_cached(m)
+        downloading = (not live and not cached) or bool(state.get("downloading") and state.get("backend") == "mlx")
+        if live:
+            label = "[mlx: warm]"
+        elif downloading:
+            label = "[mlx: downloading model...]"
+        else:
+            label = "[mlx: cold]"
+        return {"backend": "mlx", "model": m, "warm": live, "downloading": downloading, "cached": cached, "label": label}
+
+    ollama_url = normalize_ollama_host(os.environ.get("OLLAMA_HOST")) + "/api/tags"
+    live = _probe_http_json(ollama_url, timeout=0.15) is not None
+    label = "[ollama: warm]" if live else "[ollama: cold]"
+    return {"backend": "ollama", "model": m, "warm": live, "downloading": False, "cached": True, "label": label}
+
+
+def tokenize(text: str, drop_stopwords: bool = True) -> List[str]:
+    raw = TOKEN_RE.findall((text or "").lower())
+    filtered = [t for t in raw if len(t) >= 2 and (not drop_stopwords or t not in STOPWORDS)]
+    if filtered:
+        return filtered
+    return [t for t in raw if len(t) >= 2]
+
+
+def parse_frontmatter(text: str) -> Tuple[Dict[str, str], str, int]:
+    """Return (meta_dict, body_text, body_start_line_1based)."""
+    if not text.startswith("---\n"):
+        return {}, text, 1
+    end = text.find("\n---\n", 4)
+    if end == -1:
+        return {}, text, 1
+    fm_block = text[4:end]
+    body_raw = text[end + 5:]
+    meta: Dict[str, str] = {}
+    current_list_key = ""
+    for line in fm_block.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("- ") and current_list_key:
+            item = stripped[2:].strip().strip("\"'")
+            if item:
+                prev = meta.get(current_list_key, "")
+                meta[current_list_key] = f"{prev}, {item}" if prev else item
+            continue
+        if ":" in line:
+            k, v = line.split(":", 1)
+            k = k.strip().lower()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+                v = v[1:-1]
+            elif v.startswith("[") and v.endswith("]"):
+                v = ", ".join(x.strip().strip("\"'") for x in v[1:-1].split(",") if x.strip())
+            meta[k] = v
+            current_list_key = k if not v else ""
+    prefix_lines = text[: end + 5].count("\n")
+    return meta, body_raw, prefix_lines + 1
+
+
+def normalize_match_text(s: str) -> str:
+    cleaned = re.sub(r"[-_/.]+", " ", (s or "").lower())
+    cleaned = re.sub(r"[^a-z0-9\s]+", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def is_summary_intent(query: str) -> bool:
+    return bool(SUMMARY_INTENT_RE.search(query or ""))
+
+
+def _split_long_block(
+    lines: List[str],
+    base_line: int,
+    target_words: int = CHUNK_TARGET_WORDS,
+    overlap_words: int = CHUNK_OVERLAP_WORDS,
+) -> List[Tuple[str, int, int]]:
+    """Split lines along paragraph/sentence boundaries (~350 words, ~60-word overlap) preserving line numbers."""
+    indexed = [(base_line + i, ln) for i, ln in enumerate(lines)]
+    while indexed and not indexed[0][1].strip():
+        indexed.pop(0)
+    while indexed and not indexed[-1][1].strip():
+        indexed.pop()
+    if not indexed:
+        return []
+
+    joined = "\n".join(ln for _, ln in indexed).strip()
+    if len(joined.split()) <= target_words:
+        return [(joined, indexed[0][0], indexed[-1][0])]
+
+    # Group into paragraphs first
+    paragraphs: List[List[Tuple[int, str]]] = []
+    cur_para: List[Tuple[int, str]] = []
+    for item in indexed:
+        if not item[1].strip():
+            if cur_para:
+                paragraphs.append(cur_para)
+                cur_para = []
+        else:
+            cur_para.append(item)
+    if cur_para:
+        paragraphs.append(cur_para)
+
+    # Expand paragraphs/long lines into sentence-level units with line numbers
+    units: List[Tuple[int, str, int]] = []  # (lineno, text, word_count)
+    for para in paragraphs:
+        p_text = "\n".join(ln for _, ln in para)
+        if len(p_text.split()) <= target_words // 2:
+            for lno, ln in para:
+                wc = len(ln.split())
+                if wc > 0:
+                    units.append((lno, ln, wc))
+            continue
+        for lno, ln in para:
+            wc = len(ln.split())
+            if wc <= 40:
+                if wc > 0:
+                    units.append((lno, ln, wc))
+            else:
+                sentences = re.split(r"(?<=[.!?])\s+", ln.strip())
+                for sent in sentences:
+                    s_clean = sent.strip()
+                    swc = len(s_clean.split())
+                    if swc > 0:
+                        units.append((lno, s_clean, swc))
+
+    if not units:
+        return [(joined, indexed[0][0], indexed[-1][0])]
+
+    segments: List[Tuple[str, int, int]] = []
+    n = len(units)
+    start_idx = 0
+    while start_idx < n:
+        cur_words = 0
+        end_idx = start_idx
+        while end_idx < n:
+            uw = units[end_idx][2]
+            if end_idx > start_idx and cur_words + uw > target_words:
+                break
+            cur_words += uw
+            end_idx += 1
+
+        seg_slice = units[start_idx:end_idx]
+        # Re-combine consecutive units on the same line or different lines cleanly
+        lines_buf: List[str] = []
+        prev_lno: Optional[int] = None
+        for lno, txt, _wc in seg_slice:
+            if prev_lno is not None and lno == prev_lno and lines_buf:
+                lines_buf[-1] = f"{lines_buf[-1]} {txt}"
+            else:
+                lines_buf.append(txt)
+            prev_lno = lno
+        seg_text = "\n".join(lines_buf).strip()
+        if seg_text:
+            segments.append((seg_text, seg_slice[0][0], seg_slice[-1][0]))
+
+        if end_idx >= n:
+            break
+
+        back_words = 0
+        next_start = end_idx
+        while next_start > start_idx + 1 and back_words < overlap_words:
+            next_start -= 1
+            back_words += units[next_start][2]
+        start_idx = max(start_idx + 1, next_start)
+
+    return segments
+
+
+@dataclass
+class Chunk:
+    chunk_id: int
+    course: str
+    category: str  # note, transcript, syllabus, assignment, doc, index, concept
+    file_path: str
+    rel_path: str
+    title: str
+    heading: str
+    start_line: int
+    end_line: int
+    mtime: float
+    text: str
+    meta_text: str
+    tokens: List[str] = field(default_factory=list)
+    tf: Counter = field(default_factory=Counter)
+    meta_tokens: set = field(default_factory=set)
+
+    @property
+    def citation(self) -> str:
+        loc = f"L{self.start_line}-L{self.end_line}" if self.end_line >= self.start_line else f"L{self.start_line}"
+        return f"{self.rel_path} § {self.heading} ({loc})"
+
+
+@dataclass
+class FileRecord:
+    course: str
+    category: str
+    file_path: str
+    rel_path: str
+    title: str
+    mtime: float
+    chunk_count: int
+    preview: str
+
+
+@dataclass
+class FocusedFile:
+    file_path: str
+    rel_path: str
+    title: str
+    category: str
+    text: str
+    word_count: int
+    line_count: int
+    truncated: bool
+    chunks: List[Chunk]
+
+
+class VaultIndex:
+    def __init__(
+        self,
+        vault_dir: str = DEFAULT_VAULT_DIR,
+        concepts_dir: str = DEFAULT_CONCEPTS_DIR,
+        course: Optional[str] = None,
+        include_concepts: bool = False,
+    ) -> None:
+        self.vault_dir = os.path.expanduser(vault_dir)
+        self.concepts_dir = os.path.expanduser(concepts_dir)
+        self.requested_course = course
+        self.resolved_course: Optional[str] = None
+        self.include_concepts = include_concepts
+
+        self.files: List[FileRecord] = []
+        self.chunks: List[Chunk] = []
+        self.df: Counter = Counter()
+        self.avg_len: float = 1.0
+
+    @staticmethod
+    def list_courses(vault_dir: str) -> List[str]:
+        if not os.path.isdir(vault_dir):
+            return []
+        try:
+            return sorted(
+                d for d in os.listdir(vault_dir)
+                if not d.startswith(".") and os.path.isdir(os.path.join(vault_dir, d))
+            )
+        except OSError:
+            return []
+
+    @classmethod
+    def resolve_course(cls, vault_dir: str, requested: str) -> Optional[str]:
+        req = (requested or "").strip().lower()
+        for c in cls.list_courses(vault_dir):
+            if c.lower() == req:
+                return c
+        return None
+
+    def build(self) -> None:
+        self.files = []
+        self.chunks = []
+        self.df = Counter()
+
+        discovered: List[Tuple[str, str, str, str]] = []  # (course, category, abs_path, rel_path)
+        vault_root = os.path.dirname(self.vault_dir) if os.path.basename(self.vault_dir) == "Classes" else self.vault_dir
+
+        if self.requested_course:
+            resolved = self.resolve_course(self.vault_dir, self.requested_course)
+            if not resolved:
+                avail = self.list_courses(self.vault_dir)
+                avail_str = ", ".join(avail) if avail else "(none)"
+                raise ValueError(
+                    f"Course '{self.requested_course}' not found in {self.vault_dir}. "
+                    f"Available courses: {avail_str}"
+                )
+            self.resolved_course = resolved
+            target_courses = [resolved]
+        else:
+            self.resolved_course = None
+            target_courses = self.list_courses(self.vault_dir)
+
+        for cname in target_courses:
+            cdir = os.path.join(self.vault_dir, cname)
+            # Root markdown files
+            try:
+                for fn in sorted(os.listdir(cdir)):
+                    if fn.startswith(".") or not fn.lower().endswith(".md"):
+                        continue
+                    fp = os.path.join(cdir, fn)
+                    if not os.path.isfile(fp):
+                        continue
+                    low = fn.lower()
+                    if low == "syllabus.md":
+                        cat = "syllabus"
+                    elif low == "index.md":
+                        cat = "index"
+                    else:
+                        cat = "doc"
+                    discovered.append((cname, cat, fp, os.path.relpath(fp, vault_root)))
+            except OSError:
+                pass
+
+            # Assignments/*.md
+            assign_dir = os.path.join(cdir, "Assignments")
+            if os.path.isdir(assign_dir):
+                for fn in sorted(os.listdir(assign_dir)):
+                    if fn.startswith(".") or not fn.lower().endswith(".md"):
+                        continue
+                    fp = os.path.join(assign_dir, fn)
+                    if os.path.isfile(fp):
+                        discovered.append((cname, "assignment", fp, os.path.relpath(fp, vault_root)))
+
+            # Notes/*.md and Notes/*.txt
+            notes_dir = os.path.join(cdir, "Notes")
+            if os.path.isdir(notes_dir):
+                for fn in sorted(os.listdir(notes_dir)):
+                    if fn.startswith("."):
+                        continue
+                    low = fn.lower()
+                    if not low.endswith((".md", ".txt")):
+                        continue
+                    fp = os.path.join(notes_dir, fn)
+                    if os.path.isfile(fp):
+                        cat = "transcript" if low.endswith(".txt") else "note"
+                        discovered.append((cname, cat, fp, os.path.relpath(fp, vault_root)))
+
+            # Transcripts/*.md and Transcripts/*.txt
+            tr_dir = os.path.join(cdir, "Transcripts")
+            if os.path.isdir(tr_dir):
+                for fn in sorted(os.listdir(tr_dir)):
+                    if fn.startswith("."):
+                        continue
+                    if not fn.lower().endswith((".md", ".txt")):
+                        continue
+                    fp = os.path.join(tr_dir, fn)
+                    if os.path.isfile(fp):
+                        discovered.append((cname, "transcript", fp, os.path.relpath(fp, vault_root)))
+
+            # Files/*.txt (lecturedl transcripts) and Files/*.md
+            files_dir = os.path.join(cdir, "Files")
+            if os.path.isdir(files_dir):
+                for fn in sorted(os.listdir(files_dir)):
+                    if fn.startswith("."):
+                        continue
+                    low = fn.lower()
+                    if not low.endswith((".txt", ".md")):
+                        continue
+                    fp = os.path.join(files_dir, fn)
+                    if os.path.isfile(fp):
+                        cat = "transcript" if low.endswith(".txt") else "doc"
+                        discovered.append((cname, cat, fp, os.path.relpath(fp, vault_root)))
+
+        # ~/vault/Concepts/ and general vault notes when global or explicitly requested
+        if (not self.requested_course or self.include_concepts) and os.path.isdir(self.concepts_dir):
+            for dirpath, dirnames, filenames in os.walk(self.concepts_dir):
+                dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+                for fn in sorted(filenames):
+                    if fn.startswith(".") or not fn.lower().endswith((".md", ".txt")):
+                        continue
+                    fp = os.path.join(dirpath, fn)
+                    if os.path.isfile(fp):
+                        rel = os.path.relpath(fp, vault_root)
+                        discovered.append(("Concepts", "concept", fp, rel))
+
+        if not self.requested_course and os.path.isdir(vault_root):
+            skip_dirs = {"classes", "concepts", "archive", ".obsidian", ".trash"}
+            try:
+                for entry in sorted(os.listdir(vault_root)):
+                    if entry.startswith("."):
+                        continue
+                    ep = os.path.join(vault_root, entry)
+                    if os.path.isfile(ep) and entry.lower().endswith(".md"):
+                        discovered.append(("Vault", "doc", ep, os.path.relpath(ep, vault_root)))
+                    elif os.path.isdir(ep) and entry.lower() not in skip_dirs:
+                        for dirpath, dirnames, filenames in os.walk(ep):
+                            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+                            for fn in sorted(filenames):
+                                if fn.startswith(".") or not fn.lower().endswith((".md", ".txt")):
+                                    continue
+                                fp = os.path.join(dirpath, fn)
+                                if os.path.isfile(fp):
+                                    rel = os.path.relpath(fp, vault_root)
+                                    discovered.append((entry, "note", fp, rel))
+            except OSError:
+                pass
+
+        for course_name, category, fpath, rel_path in discovered:
+            self._ingest_file(course_name, category, fpath, rel_path)
+
+        total_len = sum(len(c.tokens) for c in self.chunks)
+        self.avg_len = (total_len / len(self.chunks)) if self.chunks else 1.0
+        for c in self.chunks:
+            for tok in set(c.tokens):
+                self.df[tok] += 1
+
+    def _ingest_file(self, course: str, category: str, fpath: str, rel_path: str) -> None:
+        try:
+            with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+                raw = f.read()
+            mtime = os.path.getmtime(fpath)
+        except OSError:
+            return
+
+        if not raw.strip():
+            return
+
+        if fpath.lower().endswith(".txt"):
+            new_chunks, title, preview = self._parse_txt_transcript(
+                raw, course, category, fpath, rel_path, mtime
+            )
+        else:
+            new_chunks, title, preview = self._parse_markdown(
+                raw, course, category, fpath, rel_path, mtime
+            )
+
+        self.chunks.extend(new_chunks)
+        self.files.append(
+            FileRecord(
+                course=course,
+                category=category,
+                file_path=fpath,
+                rel_path=rel_path,
+                title=title,
+                mtime=mtime,
+                chunk_count=len(new_chunks),
+                preview=preview,
+            )
+        )
+
+    def _parse_txt_transcript(
+        self,
+        raw: str,
+        course: str,
+        category: str,
+        fpath: str,
+        rel_path: str,
+        mtime: float,
+        chunk_id_offset: Optional[int] = None,
+    ) -> Tuple[List[Chunk], str, str]:
+        lines = raw.splitlines()
+        meta: Dict[str, str] = {}
+        body_start_idx = 0
+
+        for i, ln in enumerate(lines[:12]):
+            s = ln.strip()
+            if SEPARATOR_RE.match(s):
+                body_start_idx = i + 1
+                break
+            m = TRANSCRIPT_HEADER_RE.match(s)
+            if m:
+                meta[m.group(1).lower()] = m.group(2).strip()
+                body_start_idx = i + 1
+            elif s:
+                break
+
+        title = meta.get("transcript") or os.path.splitext(os.path.basename(fpath))[0]
+        body_lines = lines[body_start_idx:]
+        segments = _split_long_block(
+            body_lines,
+            body_start_idx + 1,
+            target_words=CHUNK_TARGET_WORDS,
+            overlap_words=CHUNK_OVERLAP_WORDS,
+        )
+        if not segments:
+            return [], title, ""
+
+        meta_str = " ".join(
+            p for p in (
+                course,
+                title,
+                meta.get("course", ""),
+                meta.get("date", ""),
+                os.path.basename(fpath),
+                "transcript lecture",
+            ) if p
+        )
+        m_tokens = set(tokenize(meta_str))
+
+        out: List[Chunk] = []
+        base_cid = len(self.chunks) if chunk_id_offset is None else chunk_id_offset
+        for idx, (seg_text, sl, el) in enumerate(segments, 1):
+            heading = f"Transcript Part {idx}"
+            toks = tokenize(seg_text)
+            if not toks:
+                continue
+            out.append(
+                Chunk(
+                    chunk_id=base_cid + len(out),
+                    course=course,
+                    category=category,
+                    file_path=fpath,
+                    rel_path=rel_path,
+                    title=title,
+                    heading=heading,
+                    start_line=sl,
+                    end_line=el,
+                    mtime=mtime,
+                    text=seg_text,
+                    meta_text=meta_str,
+                    tokens=toks,
+                    tf=Counter(toks),
+                    meta_tokens=m_tokens,
+                )
+            )
+        preview = re.sub(r"\s+", " ", segments[0][0])[:160]
+        return out, title, preview
+
+    def _parse_markdown(
+        self,
+        raw: str,
+        course: str,
+        category: str,
+        fpath: str,
+        rel_path: str,
+        mtime: float,
+        chunk_id_offset: Optional[int] = None,
+    ) -> Tuple[List[Chunk], str, str]:
+        meta, body, body_start_line = parse_frontmatter(raw)
+        title = meta.get("title", "").strip()
+        lines = body.splitlines()
+        if not title:
+            for ln in lines:
+                s = ln.strip()
+                if s.startswith("# "):
+                    title = s[2:].strip()
+                    break
+        if not title:
+            title = os.path.splitext(os.path.basename(fpath))[0].replace("-", " ")
+
+        # Split into heading sections
+        sections: List[Tuple[str, int, List[str]]] = []
+        stack: List[Tuple[int, str]] = []
+        cur_heading = title
+        cur_start = body_start_line
+        cur_lines: List[str] = []
+        in_code = False
+
+        for offset, ln in enumerate(lines):
+            lineno = body_start_line + offset
+            stripped = ln.strip()
+            if stripped.startswith("```"):
+                in_code = not in_code
+                cur_lines.append(ln)
+                continue
+            if not in_code:
+                m_h = HEADING_RE.match(ln)
+                if m_h:
+                    if any(x.strip() for x in cur_lines):
+                        sections.append((cur_heading, cur_start, cur_lines))
+                    lvl = len(m_h.group(1))
+                    h_txt = m_h.group(2).strip()
+                    while stack and stack[-1][0] >= lvl:
+                        stack.pop()
+                    stack.append((lvl, h_txt))
+                    cur_heading = " > ".join(h for _, h in stack)
+                    cur_start = lineno
+                    cur_lines = [ln]
+                    continue
+            cur_lines.append(ln)
+
+        if any(x.strip() for x in cur_lines):
+            sections.append((cur_heading, cur_start, cur_lines))
+
+        meta_base = " ".join(
+            p for p in (
+                course,
+                title,
+                meta.get("course", ""),
+                meta.get("tags", ""),
+                meta.get("aliases", ""),
+                meta.get("type", ""),
+                meta.get("kind", ""),
+                meta.get("date", ""),
+                os.path.basename(fpath),
+            ) if p
+        )
+
+        out: List[Chunk] = []
+        base_cid = len(self.chunks) if chunk_id_offset is None else chunk_id_offset
+        first_preview = ""
+        for sec_heading, sec_start, sec_lines in sections:
+            segments = _split_long_block(
+                sec_lines,
+                sec_start,
+                target_words=CHUNK_TARGET_WORDS,
+                overlap_words=CHUNK_OVERLAP_WORDS,
+            )
+            for seg_idx, (seg_text, sl, el) in enumerate(segments, 1):
+                if not first_preview:
+                    first_preview = re.sub(r"\s+", " ", seg_text)[:160]
+                disp_heading = (
+                    f"{sec_heading} (part {seg_idx})" if len(segments) > 1 else sec_heading
+                )
+                toks = tokenize(seg_text)
+                if not toks:
+                    continue
+                full_meta = f"{meta_base} {sec_heading}"
+                out.append(
+                    Chunk(
+                        chunk_id=base_cid + len(out),
+                        course=course,
+                        category=category,
+                        file_path=fpath,
+                        rel_path=rel_path,
+                        title=title,
+                        heading=disp_heading,
+                        start_line=sl,
+                        end_line=el,
+                        mtime=mtime,
+                        text=seg_text,
+                        meta_text=full_meta,
+                        tokens=toks,
+                        tf=Counter(toks),
+                        meta_tokens=set(tokenize(full_meta)),
+                    )
+                )
+
+        return out, title, first_preview
+
+    def retrieve(
+        self,
+        query: str,
+        top_k: int = 6,
+        max_chars: int = 6500,
+        chunks_override: Optional[Sequence[Chunk]] = None,
+    ) -> List[Tuple[float, Chunk]]:
+        pool = list(chunks_override) if chunks_override is not None else self.chunks
+        if not pool:
+            return []
+
+        q_tokens = tokenize(query, drop_stopwords=True)
+        if not q_tokens:
+            q_tokens = tokenize(query, drop_stopwords=False)
+        if not q_tokens:
+            return []
+
+        unique_q = list(dict.fromkeys(q_tokens))
+        q_norm = re.sub(r"\s+", " ", (query or "").strip().lower())
+        is_syllabus_q = any(t in SYLLABUS_QUERY_TERMS for t in unique_q)
+
+        if chunks_override is not None:
+            local_df: Counter = Counter()
+            for c in pool:
+                for tok in set(c.tokens):
+                    local_df[tok] += 1
+            df_map = local_df
+            avg_dl = (sum(len(c.tokens) for c in pool) / len(pool)) or 1.0
+        else:
+            df_map = self.df
+            avg_dl = self.avg_len or 1.0
+
+        n_docs = len(pool)
+        k1 = 1.5
+        b = 0.75
+
+        idf_map: Dict[str, float] = {}
+        for t in unique_q:
+            df_t = df_map.get(t, 0)
+            idf_map[t] = math.log(1.0 + (n_docs - df_t + 0.5) / (df_t + 0.5))
+
+        scored: List[Tuple[float, Chunk]] = []
+        for ch in pool:
+            dl = len(ch.tokens)
+            bm25 = 0.0
+            meta_boost = 0.0
+            for t in unique_q:
+                idf = idf_map[t]
+                tf = ch.tf.get(t, 0)
+                if tf > 0:
+                    denom = tf + k1 * (1.0 - b + b * (dl / avg_dl))
+                    bm25 += idf * (tf * (k1 + 1.0)) / denom
+                if t in ch.meta_tokens:
+                    meta_boost += 2.5 * idf
+
+            total = bm25 + meta_boost
+            if total <= 0.0:
+                continue
+
+            if len(unique_q) >= 2 and q_norm:
+                if q_norm in ch.text.lower() or q_norm in ch.heading.lower():
+                    total += 3.0
+
+            if ch.category == "index":
+                total *= 0.35
+            elif ch.category == "syllabus" and is_syllabus_q:
+                total *= 1.25
+
+            scored.append((total, ch))
+
+        scored.sort(key=lambda x: (-x[0], -x[1].mtime, x[1].start_line))
+        if not scored:
+            return []
+
+        unique_files = len({ch.file_path for _, ch in scored})
+        per_file_cap = 3 if unique_files > 1 else top_k
+
+        selected: List[Tuple[float, Chunk]] = []
+        file_counts: Counter = Counter()
+        used_ids = set()
+        used_chars = 0
+
+        def try_add(score: float, ch: Chunk, enforce_cap: bool) -> bool:
+            nonlocal used_chars
+            if ch.chunk_id in used_ids:
+                return False
+            if enforce_cap and file_counts[ch.file_path] >= per_file_cap:
+                return False
+            est = len(ch.text) + len(ch.citation) + 32
+            if selected and used_chars + est > max_chars:
+                return False
+            selected.append((score, ch))
+            used_ids.add(ch.chunk_id)
+            file_counts[ch.file_path] += 1
+            used_chars += est
+            return True
+
+        for sc, ch in scored:
+            if len(selected) >= top_k:
+                break
+            try_add(sc, ch, enforce_cap=True)
+
+        # Relax per-file cap if we still have room and fewer than top_k chunks
+        if len(selected) < top_k:
+            for sc, ch in scored:
+                if len(selected) >= top_k:
+                    break
+                try_add(sc, ch, enforce_cap=False)
+
+        return selected
+
+    def retrieve_hybrid(
+        self,
+        query: str,
+        session: Optional["OllamaSession"],
+        embed_model: str,
+        cache_path: str,
+        top_k: int = 6,
+        max_chars: int = 6500,
+        chunks_override: Optional[Sequence[Chunk]] = None,
+    ) -> List[Tuple[float, Chunk]]:
+        """Combine BM25 ranking and local embedding similarity via Reciprocal Rank Fusion (RRF)."""
+        pool = list(chunks_override) if chunks_override is not None else self.chunks
+        if not pool:
+            return []
+
+        bm25_candidates = self.retrieve(
+            query,
+            top_k=max(top_k * 3, 18),
+            max_chars=max(max_chars * 4, 24000),
+            chunks_override=chunks_override,
+        )
+        if session is None or not embed_model or not session.supports_embeddings(embed_model):
+            return self._pack_chunks(bm25_candidates, top_k=top_k, max_chars=max_chars)
+
+        q_vec = session.embed_text(query, model=embed_model)
+        if not q_vec:
+            return self._pack_chunks(bm25_candidates, top_k=top_k, max_chars=max_chars)
+
+        cache = EmbeddingCache(cache_path)
+        try:
+            vec_scored: List[Tuple[float, Chunk]] = []
+            by_file: Dict[str, List[Chunk]] = {}
+            for ch in pool:
+                by_file.setdefault(ch.file_path, []).append(ch)
+
+            if len(by_file) > 20 and bm25_candidates:
+                cand_files = set()
+                for _, ch in bm25_candidates:
+                    cand_files.add(ch.file_path)
+                    if len(cand_files) >= 15:
+                        break
+                target_files = {fp: by_file[fp] for fp in by_file if fp in cand_files}
+            else:
+                target_files = by_file
+
+            for fpath, fchunks in target_files.items():
+                fhash = EmbeddingCache.file_sha256(fpath)
+                cached_vecs = cache.get_file_embeddings(fpath, embed_model, fhash, len(fchunks))
+                if cached_vecs is None:
+                    new_vecs: List[List[float]] = []
+                    failed = False
+                    for ch in fchunks:
+                        v = session.embed_text(ch.text, model=embed_model)
+                        if v is None:
+                            failed = True
+                            break
+                        new_vecs.append(v)
+                    if failed or len(new_vecs) != len(fchunks):
+                        continue
+                    cache.store_file_embeddings(
+                        fpath, embed_model, fhash, [c.text for c in fchunks], new_vecs
+                    )
+                    cached_vecs = new_vecs
+
+                for ch, cvec in zip(fchunks, cached_vecs):
+                    sim = cosine_similarity(q_vec, cvec)
+                    if sim > 0.0:
+                        vec_scored.append((sim, ch))
+        finally:
+            cache.close()
+
+        if not vec_scored:
+            return self._pack_chunks(bm25_candidates, top_k=top_k, max_chars=max_chars)
+
+        vec_scored.sort(key=lambda x: (-x[0], -x[1].mtime, x[1].start_line))
+        fused = rrf_fuse(
+            [ch for _, ch in bm25_candidates],
+            [ch for _, ch in vec_scored[: max(top_k * 3, 18)]],
+            k=60,
+        )
+        return self._pack_chunks(fused, top_k=top_k, max_chars=max_chars)
+
+    @staticmethod
+    def _pack_chunks(
+        scored: Sequence[Tuple[float, Chunk]],
+        top_k: int,
+        max_chars: int,
+    ) -> List[Tuple[float, Chunk]]:
+        if not scored:
+            return []
+        unique_files = len({ch.file_path for _, ch in scored})
+        per_file_cap = 3 if unique_files > 1 else top_k
+        selected: List[Tuple[float, Chunk]] = []
+        file_counts: Counter = Counter()
+        used_ids = set()
+        used_chars = 0
+
+        def try_add(score: float, ch: Chunk, enforce_cap: bool) -> bool:
+            nonlocal used_chars
+            if ch.chunk_id in used_ids:
+                return False
+            if enforce_cap and file_counts[ch.file_path] >= per_file_cap:
+                return False
+            est = len(ch.text) + len(ch.citation) + 64
+            if selected and used_chars + est > max_chars:
+                return False
+            selected.append((score, ch))
+            used_ids.add(ch.chunk_id)
+            file_counts[ch.file_path] += 1
+            used_chars += est
+            return True
+
+        for sc, ch in scored:
+            if len(selected) >= top_k:
+                break
+            try_add(sc, ch, enforce_cap=True)
+        if len(selected) < top_k:
+            for sc, ch in scored:
+                if len(selected) >= top_k:
+                    break
+                try_add(sc, ch, enforce_cap=False)
+        return selected
+
+    def select_quiz_chunks(
+        self,
+        num_questions: int,
+        topic: str = "",
+        completed_slugs: Optional[Sequence[str]] = None,
+    ) -> List[Chunk]:
+        if not self.chunks:
+            return []
+
+        if completed_slugs is not None:
+            slug_set = {s.lower() for s in completed_slugs if s}
+            covered_chunks = [
+                ch for ch in self.chunks
+                if (
+                    ch.category in ("note", "transcript", "concept")
+                    or (
+                        ch.category == "assignment"
+                        and os.path.splitext(os.path.basename(ch.file_path))[0].lower() in slug_set
+                    )
+                )
+                and len(ch.tokens) >= 5
+            ]
+            if not covered_chunks:
+                return []
+            if topic.strip():
+                hits = self.retrieve(
+                    topic.strip(),
+                    top_k=max(num_questions * 2, 8),
+                    max_chars=24000,
+                    chunks_override=covered_chunks,
+                )
+                if hits:
+                    return [ch for _, ch in hits][:num_questions]
+            by_file: Dict[str, List[Chunk]] = {}
+            file_mtime: Dict[str, float] = {}
+            for ch in covered_chunks:
+                by_file.setdefault(ch.file_path, []).append(ch)
+                file_mtime[ch.file_path] = max(file_mtime.get(ch.file_path, 0.0), ch.mtime)
+            ordered_files = sorted(by_file.keys(), key=lambda fp: (-file_mtime[fp], fp))
+            picked: List[Chunk] = []
+            round_idx = 0
+            while len(picked) < num_questions:
+                progressed = False
+                for fp in ordered_files:
+                    lst = by_file[fp]
+                    if round_idx < len(lst):
+                        picked.append(lst[round_idx])
+                        progressed = True
+                        if len(picked) >= num_questions:
+                            break
+                if not progressed:
+                    break
+                round_idx += 1
+            return picked
+
+        if topic.strip():
+            hits = self.retrieve(topic.strip(), top_k=max(num_questions * 2, 8), max_chars=24000)
+            if hits:
+                # Prioritize notes/transcripts among topic hits while keeping diversity
+                preferred = [
+                    ch for _, ch in hits
+                    if ch.category in ("note", "transcript", "concept")
+                ]
+                others = [
+                    ch for _, ch in hits
+                    if ch.category not in ("note", "transcript", "concept")
+                ]
+                ordered = preferred + others
+                return ordered[:num_questions]
+
+        # Prioritize recent Notes/ and Transcripts/ sorted by mtime desc
+        study_chunks = [
+            ch for ch in self.chunks
+            if ch.category in ("note", "transcript") and len(ch.tokens) >= 5
+        ]
+        if not study_chunks:
+            study_chunks = [
+                ch for ch in self.chunks
+                if ch.category in ("note", "transcript", "concept", "syllabus", "assignment", "doc")
+                and len(ch.tokens) >= 5
+            ]
+        if not study_chunks:
+            study_chunks = [ch for ch in self.chunks if ch.category != "index"] or list(self.chunks)
+
+        # Group by file sorted by newest mtime first, then round-robin across files
+        by_file: Dict[str, List[Chunk]] = {}
+        file_mtime: Dict[str, float] = {}
+        for ch in study_chunks:
+            by_file.setdefault(ch.file_path, []).append(ch)
+            file_mtime[ch.file_path] = max(file_mtime.get(ch.file_path, 0.0), ch.mtime)
+
+        ordered_files = sorted(by_file.keys(), key=lambda fp: (-file_mtime[fp], fp))
+        picked: List[Chunk] = []
+        round_idx = 0
+        while len(picked) < num_questions:
+            progressed = False
+            for fp in ordered_files:
+                lst = by_file[fp]
+                if round_idx < len(lst):
+                    picked.append(lst[round_idx])
+                    progressed = True
+                    if len(picked) >= num_questions:
+                        break
+            if not progressed:
+                break
+            round_idx += 1
+        return picked
+
+
+def detect_referenced_files(query: str, index: VaultIndex) -> List[FileRecord]:
+    """Match normalized query tokens/n-grams against indexed file stems & titles for auto-scoping."""
+    q_norm = normalize_match_text(query)
+    if not q_norm or not index.files:
+        return []
+    q_compact = q_norm.replace(" ", "")
+    q_tokens = set(q_norm.split())
+    wants_lecture_or_note = bool(q_tokens & {"lecture", "lec", "transcript", "note", "notes", "recording"})
+    wants_index = "index" in q_tokens
+
+    scored: List[Tuple[float, FileRecord]] = []
+    for rec in index.files:
+        if rec.category == "index" and not wants_index:
+            continue
+        stem = os.path.splitext(os.path.basename(rec.file_path))[0]
+        stem_norm = normalize_match_text(stem)
+        title_norm = normalize_match_text(rec.title)
+        if not stem_norm and not title_norm:
+            continue
+
+        score = 0.0
+        for cand_norm in {x for x in (stem_norm, title_norm) if x}:
+            cand_compact = cand_norm.replace(" ", "")
+            cand_tokens = [t for t in cand_norm.split() if len(t) >= 2 or t.isdigit()]
+            if not cand_tokens:
+                continue
+
+            if len(cand_norm) >= 4 and re.search(rf"(?<![a-z0-9]){re.escape(cand_norm)}(?![a-z0-9])", q_norm):
+                score = max(score, 12.0 + len(cand_tokens))
+            elif len(cand_compact) >= 5 and cand_compact in q_compact:
+                score = max(score, 11.0 + len(cand_tokens))
+            elif all(t in q_tokens for t in cand_tokens):
+                has_digit_tok = any(any(c.isdigit() for c in t) for t in cand_tokens)
+                if len(cand_tokens) >= 2 or has_digit_tok or (len(cand_tokens[0]) >= 6 and cand_tokens[0] in q_tokens):
+                    score = max(score, 10.0 + len(cand_tokens))
+
+        if score >= 10.0:
+            if wants_lecture_or_note and rec.category in ("transcript", "note"):
+                score += 1.5
+            if rec.category == "syllabus" and "syllabus" in q_tokens:
+                score += 1.5
+            scored.append((score, rec))
+
+    scored.sort(key=lambda x: (-x[0], -x[1].mtime, x[1].rel_path))
+    if not scored:
+        return []
+
+    top_score = scored[0][0]
+    if len(scored) == 1 or (top_score - scored[1][0]) >= 2.0:
+        return [scored[0][1]]
+    return [rec for sc, rec in scored if (top_score - sc) < 2.0]
+
+
+def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = 0.0
+    na = 0.0
+    nb = 0.0
+    for x, y in zip(a, b):
+        dot += x * y
+        na += x * x
+        nb += y * y
+    denom = math.sqrt(na) * math.sqrt(nb)
+    return (dot / denom) if denom > 0.0 else 0.0
+
+
+def rrf_fuse(
+    bm25_chunks: Sequence[Chunk],
+    vec_chunks: Sequence[Chunk],
+    k: int = 60,
+) -> List[Tuple[float, Chunk]]:
+    """Reciprocal Rank Fusion: 1/(k + rank_bm25) + 1/(k + rank_vec)."""
+    scores: Dict[int, float] = {}
+    by_id: Dict[int, Chunk] = {}
+    for rank, ch in enumerate(bm25_chunks, 1):
+        by_id[ch.chunk_id] = ch
+        scores[ch.chunk_id] = scores.get(ch.chunk_id, 0.0) + 1.0 / (k + rank)
+    for rank, ch in enumerate(vec_chunks, 1):
+        by_id[ch.chunk_id] = ch
+        scores[ch.chunk_id] = scores.get(ch.chunk_id, 0.0) + 1.0 / (k + rank)
+    fused = [(sc, by_id[cid]) for cid, sc in scores.items()]
+    fused.sort(key=lambda x: (-x[0], -x[1].mtime, x[1].start_line))
+    return fused
+
+
+class EmbeddingCache:
+    """SQLite cache for chunk embeddings keyed by file path + SHA-256 hash."""
+
+    def __init__(self, db_path: str = DEFAULT_EMBED_CACHE) -> None:
+        self.db_path = os.path.expanduser(db_path)
+        parent = os.path.dirname(self.db_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self.conn = sqlite3.connect(self.db_path, timeout=5.0)
+        self.conn.execute("PRAGMA journal_mode=WAL;")
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS file_hashes (
+                file_path TEXT NOT NULL,
+                model TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (file_path, model)
+            );
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS chunk_embeddings (
+                file_path TEXT NOT NULL,
+                model TEXT NOT NULL,
+                chunk_idx INTEGER NOT NULL,
+                text_hash TEXT NOT NULL,
+                dim INTEGER NOT NULL,
+                vec BLOB NOT NULL,
+                PRIMARY KEY (file_path, model, chunk_idx)
+            );
+            """
+        )
+
+    @staticmethod
+    def file_sha256(fpath: str) -> str:
+        h = hashlib.sha256()
+        with open(fpath, "rb") as f:
+            while True:
+                blk = f.read(65536)
+                if not blk:
+                    break
+                h.update(blk)
+        return h.hexdigest()
+
+    def get_file_embeddings(
+        self,
+        fpath: str,
+        model: str,
+        sha256: str,
+        expected_chunks: int,
+    ) -> Optional[List[List[float]]]:
+        row = self.conn.execute(
+            "SELECT sha256 FROM file_hashes WHERE file_path = ? AND model = ?",
+            (fpath, model),
+        ).fetchone()
+        if not row or row[0] != sha256:
+            return None
+        rows = self.conn.execute(
+            "SELECT chunk_idx, vec FROM chunk_embeddings WHERE file_path = ? AND model = ? ORDER BY chunk_idx ASC",
+            (fpath, model),
+        ).fetchall()
+        if len(rows) != expected_chunks:
+            return None
+        out: List[List[float]] = []
+        for idx, (_cidx, blob) in enumerate(rows):
+            if _cidx != idx:
+                return None
+            arr = array.array("f")
+            arr.frombytes(blob)
+            out.append(list(arr))
+        return out
+
+    def store_file_embeddings(
+        self,
+        fpath: str,
+        model: str,
+        sha256: str,
+        texts: Sequence[str],
+        vectors: Sequence[Sequence[float]],
+    ) -> None:
+        now = int(time.time())
+        with self.conn:
+            self.conn.execute(
+                "DELETE FROM chunk_embeddings WHERE file_path = ? AND model = ?",
+                (fpath, model),
+            )
+            self.conn.execute(
+                "INSERT OR REPLACE INTO file_hashes (file_path, model, sha256, updated_at) VALUES (?, ?, ?, ?)",
+                (fpath, model, sha256, now),
+            )
+            for idx, (txt, vec) in enumerate(zip(texts, vectors)):
+                arr = array.array("f", (float(x) for x in vec))
+                th = hashlib.sha256(txt.encode("utf-8", errors="replace")).hexdigest()[:16]
+                self.conn.execute(
+                    "INSERT INTO chunk_embeddings (file_path, model, chunk_idx, text_hash, dim, vec) VALUES (?, ?, ?, ?, ?, ?)",
+                    (fpath, model, idx, th, len(arr), arr.tobytes()),
+                )
+
+    def close(self) -> None:
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+
+
+def resolve_file_arg(spec: str, index: VaultIndex) -> Optional[str]:
+    """Resolve --file / /file argument by 1-based list index, path, or basename/substring."""
+    raw = (spec or "").strip()
+    if not raw:
+        return None
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+        raw = raw[1:-1]
+
+    ordered_files = sorted(index.files, key=lambda f: (-f.mtime, f.rel_path))
+    if raw.isdigit():
+        idx_num = int(raw)
+        if 1 <= idx_num <= len(ordered_files):
+            return ordered_files[idx_num - 1].file_path
+
+    expanded = os.path.expanduser(raw)
+    candidates = [expanded]
+    if not os.path.isabs(expanded):
+        if index.resolved_course:
+            c_dir = os.path.join(index.vault_dir, index.resolved_course)
+            candidates.extend([
+                os.path.join(c_dir, expanded),
+                os.path.join(c_dir, "Notes", expanded),
+                os.path.join(c_dir, "Transcripts", expanded),
+                os.path.join(c_dir, "Files", expanded),
+                os.path.join(c_dir, "Assignments", expanded),
+            ])
+        candidates.append(os.path.join(index.vault_dir, expanded))
+        candidates.append(os.path.join(os.path.dirname(index.vault_dir), expanded))
+
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return os.path.abspath(cand)
+
+    low = raw.lower()
+    exact_base = [f.file_path for f in ordered_files if os.path.basename(f.file_path).lower() == low]
+    if exact_base:
+        return exact_base[0]
+    exact_stem = [
+        f.file_path for f in ordered_files
+        if os.path.splitext(os.path.basename(f.file_path))[0].lower() == low
+    ]
+    if exact_stem:
+        return exact_stem[0]
+    partial = [
+        f.file_path for f in ordered_files
+        if low in os.path.basename(f.file_path).lower() or low in f.rel_path.lower()
+    ]
+    if partial:
+        return partial[0]
+    return None
+
+
+def load_focused_file(
+    fpath: str,
+    index: VaultIndex,
+    max_words: int = MAX_FOCUS_WORDS,
+) -> FocusedFile:
+    abs_path = os.path.abspath(os.path.expanduser(fpath))
+    if not os.path.isfile(abs_path):
+        raise ValueError(f"File not found: {fpath}")
+
+    with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
+        raw = f.read()
+
+    vault_root = (
+        os.path.dirname(index.vault_dir)
+        if os.path.basename(index.vault_dir) == "Classes"
+        else index.vault_dir
+    )
+    try:
+        rel_path = os.path.relpath(abs_path, vault_root)
+    except ValueError:
+        rel_path = os.path.basename(abs_path)
+    if rel_path.startswith(".."):
+        rel_path = os.path.basename(abs_path)
+
+    mtime = os.path.getmtime(abs_path)
+    course_lbl = index.resolved_course or "Focused"
+    is_txt = abs_path.lower().endswith(".txt")
+    category = "transcript" if is_txt else "note"
+
+    if is_txt:
+        chunks, title, _prev = index._parse_txt_transcript(
+            raw, course_lbl, category, abs_path, rel_path, mtime, chunk_id_offset=0
+        )
+        lines = raw.splitlines()
+        body_start_idx = 0
+        for i, ln in enumerate(lines[:12]):
+            s = ln.strip()
+            if SEPARATOR_RE.match(s):
+                body_start_idx = i + 1
+                break
+            if TRANSCRIPT_HEADER_RE.match(s):
+                body_start_idx = i + 1
+            elif s:
+                break
+        body_text = "\n".join(lines[body_start_idx:]).strip()
+    else:
+        chunks, title, _prev = index._parse_markdown(
+            raw, course_lbl, category, abs_path, rel_path, mtime, chunk_id_offset=0
+        )
+        _meta, body_text, _bsl = parse_frontmatter(raw)
+        body_text = body_text.strip()
+
+    if not body_text:
+        body_text = raw.strip()
+
+    line_count = len(body_text.splitlines())
+    words = body_text.split()
+    word_count = len(words)
+    truncated = False
+    if word_count > max_words:
+        truncated = True
+        kept = " ".join(words[:max_words])
+        body_text = (
+            f"{kept}\n\n[Note: Document truncated at {max_words:,} of {word_count:,} words "
+            "to fit local context budget.]"
+        )
+
+    return FocusedFile(
+        file_path=abs_path,
+        rel_path=rel_path,
+        title=title or os.path.basename(abs_path),
+        category=category,
+        text=body_text,
+        word_count=min(word_count, max_words),
+        line_count=line_count,
+        truncated=truncated,
+        chunks=chunks,
+    )
+
+
+def select_even_chunks(chunks: Sequence[Chunk], count: int) -> List[Chunk]:
+    """Sample up to `count` chunks evenly across the full span of a file."""
+    n = len(chunks)
+    if n == 0 or count <= 0:
+        return []
+    if n <= count:
+        return list(chunks)
+    if count == 1:
+        return [chunks[n // 2]]
+    picked: List[Chunk] = []
+    seen = set()
+    for i in range(count):
+        idx = int(round(i * (n - 1) / (count - 1)))
+        if idx not in seen:
+            seen.add(idx)
+            picked.append(chunks[idx])
+    return picked
+
+
+class OllamaSession:
+    """Zero-daemon Ollama manager: reuses live server or spawns temporary serve & exits cleanly."""
+
+    def __init__(self, keep_alive: str = DEFAULT_KEEP_ALIVE) -> None:
+        self.keep_alive = keep_alive
+        self.base_url = normalize_ollama_host(os.environ.get("OLLAMA_HOST"))
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._owned_proc: Optional[subprocess.Popen] = None
+        self._models_cache: Optional[List[str]] = None
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+        timeout: float = 5.0,
+    ) -> Dict[str, Any]:
+        url = self.base_url + path
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        with self._opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    def is_alive(self) -> bool:
+        try:
+            self._request_json("GET", "/api/tags", timeout=2.0)
+            return True
+        except Exception:
+            return False
+
+    def __enter__(self) -> "OllamaSession":
+        if self.is_alive():
+            return self
+
+        env = _gui_env(self.keep_alive)
+        # Ensure child `ollama serve` binds explicit host:port matching self.base_url
+        parsed = urllib.parse.urlsplit(self.base_url)
+        env["OLLAMA_HOST"] = f"{parsed.hostname}:{parsed.port}"
+        ollama_bin = shutil.which("ollama", path=env["PATH"])
+        if not ollama_bin:
+            raise RuntimeError(
+                "ollama is not installed or not on PATH. Install with `brew install ollama`, "
+                "or run `vault-ask --search-only` for offline search."
+            )
+
+        err_tmp = tempfile.TemporaryFile(mode="w+b")
+        try:
+            self._owned_proc = subprocess.Popen(
+                [ollama_bin, "serve"],
+                stdout=subprocess.DEVNULL,
+                stderr=err_tmp,
+                env=env,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if self.is_alive():
+                    return self
+                if self._owned_proc.poll() is not None:
+                    # Another `ollama serve` may have just bound the port concurrently
+                    for _ in range(3):
+                        time.sleep(0.3)
+                        if self.is_alive():
+                            self._owned_proc = None
+                            return self
+                    break
+                time.sleep(0.25)
+
+            err_tail = ""
+            try:
+                err_tmp.seek(0)
+                raw_err = err_tmp.read().decode("utf-8", errors="replace")
+                lines = [ln.strip() for ln in raw_err.splitlines() if ln.strip()]
+                if lines:
+                    err_tail = lines[-1]
+            except Exception:
+                pass
+        finally:
+            try:
+                err_tmp.close()
+            except Exception:
+                pass
+
+        self.close()
+        detail = f" ({err_tail})" if err_tail else ""
+        raise RuntimeError(
+            "Timed out waiting for temporary `ollama serve` on "
+            f"{self.base_url}{detail}. Run `ollama serve` or use `--search-only`."
+        )
+
+    def close(self) -> None:
+        if self._owned_proc is not None:
+            proc = self._owned_proc
+            self._owned_proc = None
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def list_models(self, refresh: bool = False) -> List[str]:
+        if self._models_cache is not None and not refresh:
+            return self._models_cache
+        data = self._request_json("GET", "/api/tags", timeout=3.0)
+        models = data.get("models") or []
+        self._models_cache = [str(m.get("name", "")) for m in models if m.get("name")]
+        return self._models_cache
+
+    def has_model(self, model: str) -> bool:
+        try:
+            installed = self.list_models()
+        except Exception:
+            return False
+        candidates = {model}
+        if ":" not in model:
+            candidates.add(f"{model}:latest")
+        return any(m in candidates for m in installed)
+
+    def supports_embeddings(self, embed_model: str) -> bool:
+        return bool(embed_model and self.has_model(embed_model))
+
+    def embed_text(self, text: str, model: str, timeout: float = 10.0) -> Optional[List[float]]:
+        payload = {
+            "model": model,
+            "prompt": text,
+            "keep_alive": self.keep_alive,
+        }
+        url = self.base_url + "/api/embeddings"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with self._opener.open(req, timeout=timeout) as resp:
+                obj = json.loads(resp.read().decode("utf-8", errors="replace"))
+            vec = obj.get("embedding")
+            if isinstance(vec, list) and vec:
+                return [float(x) for x in vec]
+        except Exception:
+            return None
+        return None
+
+    def ensure_model(self, model: str) -> bool:
+        if self.has_model(model):
+            return True
+
+        print(f"{C_YELLOW}Ollama model not installed locally:{C_RESET} {model}", file=sys.stderr)
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            try:
+                ans = input(f"Pull '{model}' now via `ollama pull {model}`? [y/N]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                ans = ""
+            if ans in ("y", "yes"):
+                env = _gui_env(self.keep_alive)
+                parsed = urllib.parse.urlsplit(self.base_url)
+                env["OLLAMA_HOST"] = f"{parsed.hostname}:{parsed.port}"
+                ollama_bin = shutil.which("ollama", path=env["PATH"]) or "ollama"
+                rc = subprocess.run([ollama_bin, "pull", model], env=env).returncode
+                if rc == 0:
+                    self._models_cache = None
+                    return True
+                print(f"{C_RED}Error:{C_RESET} `ollama pull {model}` failed.", file=sys.stderr)
+                return False
+
+        print(f"Run: ollama pull {model}", file=sys.stderr)
+        return False
+
+    def unload_model(self, model: str) -> None:
+        """Best-effort immediate VRAM/RAM unload when reusing an external ollama serve."""
+        if self._owned_proc is not None or not model:
+            return
+        payload = {"model": model, "messages": [], "keep_alive": 0}
+        url = self.base_url + "/api/chat"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with self._opener.open(req, timeout=3.0) as _resp:
+                pass
+        except Exception:
+            pass
+
+    def chat_stream(
+        self,
+        messages: List[Dict[str, str]],
+        model: str,
+        temperature: float = 0.1,
+        print_tokens: bool = True,
+        num_ctx: Optional[int] = None,
+        num_predict: Optional[int] = None,
+        enable_thinking: Optional[bool] = None,
+        on_token: Optional[Any] = None,
+        stop_check: Optional[Any] = None,
+    ) -> str:
+        effective_ctx = (
+            int(num_ctx)
+            if num_ctx is not None
+            else compute_optimal_num_ctx(messages, min_ctx=2048, max_ctx=32768)
+        )
+        options: Dict[str, Any] = {
+            "temperature": temperature,
+            "top_p": 0.9,
+            "repeat_penalty": 1.1,
+            "num_ctx": effective_ctx,
+        }
+        if num_predict is not None:
+            options["num_predict"] = int(num_predict)
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "stream": True,
+            "keep_alive": self.keep_alive,
+            "options": options,
+        }
+        if enable_thinking is not None:
+            payload["think"] = bool(enable_thinking)
+        allow_think = True if enable_thinking is None else bool(enable_thinking)
+        tfilter = _ThinkStreamFilter(allow_thinking=allow_think)
+        url = self.base_url + "/api/chat"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        chunks_out: List[str] = []
+        try:
+            with self._opener.open(req, timeout=180) as resp:
+                for raw_line in resp:
+                    if stop_check is not None and stop_check():
+                        break
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        continue
+                    msg = obj.get("message") or {}
+                    tok = msg.get("content", "")
+                    if tok:
+                        filtered = tfilter.feed(tok)
+                        if filtered:
+                            chunks_out.append(filtered)
+                            if on_token is not None:
+                                on_token(filtered)
+                            elif print_tokens:
+                                sys.stdout.write(filtered)
+                                sys.stdout.flush()
+                    if obj.get("done"):
+                        break
+            tail = tfilter.flush()
+            if tail:
+                chunks_out.append(tail)
+                if on_token is not None:
+                    on_token(tail)
+                elif print_tokens:
+                    sys.stdout.write(tail)
+                    sys.stdout.flush()
+        except KeyboardInterrupt:
+            if print_tokens and on_token is None:
+                sys.stdout.write("\n[interrupted]\n")
+                sys.stdout.flush()
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"Ollama HTTP {exc.code}: {err_body}") from exc
+        if print_tokens and on_token is None:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+        out_txt = "".join(chunks_out).strip()
+        if not allow_think:
+            out_txt = strip_think_blocks(out_txt)
+        return out_txt
+
+
+class MLXSession:
+    """On-demand native Apple Silicon MLX backend via mlx_lm.server (OpenAI SSE API)."""
+
+    backend_name = "mlx"
+
+    def __init__(
+        self,
+        model: str = DEFAULT_MLX_MODEL,
+        port: int = DEFAULT_MLX_PORT,
+        cache_bytes: int = DEFAULT_MLX_CACHE_BYTES,
+        keep_alive: str = DEFAULT_KEEP_ALIVE,
+        server_bin: Optional[str] = None,
+    ) -> None:
+        self.model = model or DEFAULT_MLX_MODEL
+        self.port = int(port or DEFAULT_MLX_PORT)
+        self.cache_bytes = int(cache_bytes if cache_bytes is not None else DEFAULT_MLX_CACHE_BYTES)
+        self.keep_alive = keep_alive
+        self.server_bin = server_bin or resolve_mlx_server_bin()
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._owned_proc: Optional[subprocess.Popen] = None
+        self._ollama_tags_cache: Optional[List[str]] = None
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+        timeout: float = 3.0,
+    ) -> Dict[str, Any]:
+        url = self.base_url + path
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        with self._opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        obj = json.loads(raw) if raw.strip() else {}
+        return obj if isinstance(obj, dict) else {}
+
+    def _served_models(self, timeout: float = 0.5) -> Optional[List[str]]:
+        try:
+            obj = self._request_json("GET", "/v1/models", timeout=timeout)
+        except Exception:
+            return None
+        items = obj.get("data")
+        if isinstance(items, list):
+            return [str(m.get("id") or m.get("root") or "") for m in items if isinstance(m, dict)]
+        return []
+
+    def is_alive(self) -> bool:
+        return self._served_models(timeout=0.4) is not None
+
+    def __enter__(self) -> "MLXSession":
+        served = self._served_models(timeout=0.4)
+        if served is not None:
+            if not served or self.model in served:
+                touch_warm_state(backend="mlx", model=self.model, port=self.port, downloading=False)
+                return self
+            # A warm server is running a different model; replace if we own/tracked it.
+            st = read_warm_state()
+            if st.get("backend") == "mlx" and st.get("port") == self.port and st.get("pid"):
+                _stop_pid(st.get("pid"))
+                clear_warm_state()
+            else:
+                # Re-use already running custom server endpoint if user started one manually
+                return self
+
+        if not self.server_bin:
+            raise RuntimeError(
+                "mlx_lm.server not found. Run `./install.sh --only study-tools` or set VAULT_ASK_BACKEND=ollama."
+            )
+
+        cached = is_hf_model_cached(self.model)
+        touch_warm_state(
+            backend="mlx",
+            model=self.model,
+            port=self.port,
+            downloading=not cached,
+        )
+        cmd = [
+            self.server_bin,
+            "--model",
+            self.model,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(self.port),
+            "--prompt-cache-bytes",
+            str(self.cache_bytes),
+        ]
+        log_fh = None
+        try:
+            log_fh = open(MLX_LOG_PATH, "a+b")
+        except OSError:
+            log_fh = None
+
+        try:
+            self._owned_proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=log_fh if log_fh is not None else subprocess.DEVNULL,
+                env=_gui_env(self.keep_alive),
+                start_new_session=True,
+            )
+        finally:
+            if log_fh is not None:
+                try:
+                    log_fh.close()
+                except Exception:
+                    pass
+
+        default_timeout = 30.0 if cached else 300.0
+        try:
+            startup_timeout = float(os.environ.get("VAULT_ASK_MLX_STARTUP_TIMEOUT", str(default_timeout)))
+        except ValueError:
+            startup_timeout = default_timeout
+
+        deadline = time.monotonic() + max(5.0, startup_timeout)
+        while time.monotonic() < deadline:
+            if self.is_alive():
+                touch_warm_state(
+                    backend="mlx",
+                    model=self.model,
+                    port=self.port,
+                    pid=self._owned_proc.pid if self._owned_proc else None,
+                    downloading=False,
+                )
+                return self
+            if self._owned_proc.poll() is not None:
+                for _ in range(4):
+                    time.sleep(0.2)
+                    if self.is_alive():
+                        self._owned_proc = None
+                        touch_warm_state(backend="mlx", model=self.model, port=self.port, downloading=False)
+                        return self
+                break
+            time.sleep(0.25)
+
+        err_tail = ""
+        try:
+            if os.path.isfile(MLX_LOG_PATH):
+                with open(MLX_LOG_PATH, "r", encoding="utf-8", errors="replace") as lf:
+                    lines = [ln.strip() for ln in lf.read().splitlines() if ln.strip()]
+                    if lines:
+                        err_tail = lines[-1]
+        except OSError:
+            pass
+        self.close()
+        clear_warm_state()
+        detail = f" ({err_tail})" if err_tail else ""
+        raise RuntimeError(
+            f"Timed out waiting for temporary `mlx_lm.server` on {self.base_url}{detail}."
+        )
+
+    def close(self) -> None:
+        if self._owned_proc is not None:
+            proc = self._owned_proc
+            self._owned_proc = None
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            st = read_warm_state()
+            if st.get("pid") == proc.pid:
+                clear_warm_state()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def has_model(self, model: str) -> bool:
+        return bool(model)
+
+    def ensure_model(self, model: str) -> bool:
+        return bool(model or self.model)
+
+    def _probe_ollama_tags(self) -> List[str]:
+        if self._ollama_tags_cache is not None:
+            return self._ollama_tags_cache
+        ollama_url = normalize_ollama_host(os.environ.get("OLLAMA_HOST")) + "/api/tags"
+        obj = _probe_http_json(ollama_url, timeout=0.15)
+        if obj is None:
+            self._ollama_tags_cache = []
+            return []
+        models = obj.get("models") or []
+        self._ollama_tags_cache = [str(m.get("name", "")) for m in models if m.get("name")]
+        return self._ollama_tags_cache
+
+    def supports_embeddings(self, embed_model: str) -> bool:
+        """Use Ollama embeddings ONLY if Ollama is already running (never spawn serve)."""
+        if not embed_model:
+            return False
+        installed = self._probe_ollama_tags()
+        if not installed:
+            return False
+        cands = {embed_model}
+        if ":" not in embed_model:
+            cands.add(f"{embed_model}:latest")
+        return any(m in cands for m in installed)
+
+    def embed_text(self, text: str, model: str, timeout: float = 5.0) -> Optional[List[float]]:
+        if not self.supports_embeddings(model):
+            return None
+        url = normalize_ollama_host(os.environ.get("OLLAMA_HOST")) + "/api/embeddings"
+        payload = {"model": model, "prompt": text, "keep_alive": self.keep_alive}
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with self._opener.open(req, timeout=timeout) as resp:
+                obj = json.loads(resp.read().decode("utf-8", errors="replace"))
+            vec = obj.get("embedding")
+            if isinstance(vec, list) and vec:
+                return [float(x) for x in vec]
+        except Exception:
+            return None
+        return None
+
+    def unload_model(self, model: str) -> None:
+        touch_warm_state(backend="mlx", model=model or self.model, port=self.port, downloading=False)
+
+    def chat_stream(
+        self,
+        messages: List[Dict[str, str]],
+        model: str,
+        temperature: float = 0.1,
+        print_tokens: bool = True,
+        num_ctx: Optional[int] = None,
+        num_predict: Optional[int] = None,
+        enable_thinking: Optional[bool] = None,
+        on_token: Optional[Any] = None,
+        stop_check: Optional[Any] = None,
+    ) -> str:
+        use_model = model or self.model
+        allow_think = False if enable_thinking is None else bool(enable_thinking)
+        payload: Dict[str, Any] = {
+            "model": use_model,
+            "messages": messages,
+            "stream": True,
+            "temperature": temperature,
+            "max_tokens": int(num_predict) if num_predict is not None else 2048,
+            "chat_template_kwargs": {"enable_thinking": allow_think},
+        }
+        url = self.base_url + "/v1/chat/completions"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        tfilter = _ThinkStreamFilter(allow_thinking=allow_think)
+        chunks_out: List[str] = []
+        try:
+            with self._opener.open(req, timeout=180) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if "application/json" in ctype and "event-stream" not in ctype:
+                    obj = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    choices = obj.get("choices") or []
+                    if choices:
+                        msg_txt = ((choices[0].get("message") or {}).get("content")) or ""
+                        filtered = tfilter.feed(msg_txt) + tfilter.flush()
+                        if filtered:
+                            chunks_out.append(filtered)
+                            if on_token is not None:
+                                on_token(filtered)
+                            elif print_tokens:
+                                sys.stdout.write(filtered)
+                                sys.stdout.flush()
+                else:
+                    for raw_line in resp:
+                        if stop_check is not None and stop_check():
+                            break
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line:
+                            continue
+                        if line.startswith("data:"):
+                            line = line[5:].strip()
+                        if not line:
+                            continue
+                        if line == "[DONE]":
+                            break
+                        try:
+                            obj = json.loads(line)
+                        except ValueError:
+                            continue
+                        choices = obj.get("choices") or []
+                        if not choices:
+                            continue
+                        c0 = choices[0] or {}
+                        delta = c0.get("delta") or {}
+                        tok = delta.get("content")
+                        if tok is None:
+                            tok = (c0.get("message") or {}).get("content") or c0.get("text") or ""
+                        if tok:
+                            filtered = tfilter.feed(str(tok))
+                            if filtered:
+                                chunks_out.append(filtered)
+                                if on_token is not None:
+                                    on_token(filtered)
+                                elif print_tokens:
+                                    sys.stdout.write(filtered)
+                                    sys.stdout.flush()
+            tail = tfilter.flush()
+            if tail:
+                chunks_out.append(tail)
+                if on_token is not None:
+                    on_token(tail)
+                elif print_tokens:
+                    sys.stdout.write(tail)
+                    sys.stdout.flush()
+        except KeyboardInterrupt:
+            if print_tokens and on_token is None:
+                sys.stdout.write("\n[interrupted]\n")
+                sys.stdout.flush()
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"MLX HTTP {exc.code}: {err_body}") from exc
+        if print_tokens and on_token is None:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+        touch_warm_state(backend="mlx", model=use_model, port=self.port, downloading=False)
+        out_txt = "".join(chunks_out).strip()
+        if not allow_think:
+            out_txt = strip_think_blocks(out_txt)
+        return out_txt
+
+
+def create_session(
+    rt: Dict[str, Any],
+) -> Any:
+    """Create MLXSession or OllamaSession based on resolved runtime settings."""
+    backend = rt.get("backend", "auto")
+    if backend == "mlx":
+        mlx_bin = rt.get("mlx_server_bin") or resolve_mlx_server_bin()
+        if mlx_bin:
+            return MLXSession(
+                model=rt.get("model") or DEFAULT_MLX_MODEL,
+                port=int(rt.get("mlx_port") or DEFAULT_MLX_PORT),
+                cache_bytes=int(rt.get("mlx_cache_bytes") or DEFAULT_MLX_CACHE_BYTES),
+                keep_alive=rt.get("keep_alive") or DEFAULT_KEEP_ALIVE,
+                server_bin=mlx_bin,
+            )
+        if rt.get("requested_backend") == "mlx":
+            raise RuntimeError(
+                "VAULT_ASK_BACKEND=mlx requested, but mlx_lm.server was not found. "
+                "Run `./install.sh --only study-tools`."
+            )
+    return OllamaSession(keep_alive=rt.get("keep_alive") or DEFAULT_KEEP_ALIVE)
+
+
+def run_warm_daemon(rt: Dict[str, Any], idle_timeout: int = DEFAULT_IDLE_TIMEOUT) -> int:
+    """Internal background watcher that keeps backend warm and reaps after idle_timeout seconds."""
+    idle_sec = max(15, int(idle_timeout))
+    if rt.get("backend") != "mlx":
+        # Prime Ollama briefly with matching keep_alive and exit cleanly.
+        try:
+            with OllamaSession(keep_alive=f"{max(1, idle_sec // 60)}m") as sess:
+                if sess.has_model(rt["model"]):
+                    payload = {"model": rt["model"], "messages": [], "keep_alive": f"{max(1, idle_sec // 60)}m"}
+                    sess._request_json("POST", "/api/chat", payload=payload, timeout=10.0)
+        except Exception:
+            return 1
+        return 0
+
+    try:
+        with MLXSession(
+            model=rt["model"],
+            port=int(rt["mlx_port"]),
+            cache_bytes=int(rt["mlx_cache_bytes"]),
+            keep_alive=rt["keep_alive"],
+            server_bin=rt.get("mlx_server_bin"),
+        ) as sess:
+            proc_pid = sess._owned_proc.pid if sess._owned_proc is not None else None
+            touch_warm_state(
+                backend="mlx",
+                model=rt["model"],
+                port=int(rt["mlx_port"]),
+                pid=proc_pid,
+                downloading=False,
+            )
+            if proc_pid is None:
+                return 0
+            while True:
+                time.sleep(10)
+                if sess._owned_proc is None or sess._owned_proc.poll() is not None:
+                    break
+                st = read_warm_state()
+                last_used = float(st.get("last_used") or 0.0)
+                if last_used and (time.time() - last_used > idle_sec):
+                    break
+    except Exception:
+        clear_warm_state()
+        return 1
+    clear_warm_state()
+    return 0
+
+
+def trigger_warm_background(rt: Dict[str, Any], config_path: str, idle_timeout: int = DEFAULT_IDLE_TIMEOUT) -> int:
+    """Spawn detached warm watcher if backend isn't already warm; returns immediately."""
+    st = backend_status(backend=rt["backend"], model=rt["model"])
+    if st.get("warm"):
+        touch_warm_state(backend=rt["backend"], model=rt["model"], port=int(rt["mlx_port"]), downloading=False)
+        return 0
+    cmd = [
+        sys.executable,
+        os.path.abspath(__file__),
+        "--warm-daemon",
+        "--idle-timeout",
+        str(max(15, int(idle_timeout))),
+        "--config",
+        config_path,
+        "--backend",
+        rt["backend"],
+        "--model",
+        rt["model"],
+    ]
+    try:
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=_gui_env(rt["keep_alive"]),
+            start_new_session=True,
+        )
+    except OSError:
+        return 1
+    return 0
+
+
+def _strip_html(raw: str) -> str:
+    txt = re.sub(r"<[^>]+>", " ", raw or "")
+    txt = html.unescape(txt)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def _parse_ddg_html(raw_html: str, max_results: int = 3) -> List[Dict[str, str]]:
+    """Extract compact search results from DuckDuckGo HTML fallback."""
+    results: List[Dict[str, str]] = []
+    link_re = re.compile(
+        r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]*)"[^>]*>(.*?)</a>',
+        re.IGNORECASE | re.DOTALL,
+    )
+    snip_re = re.compile(
+        r'<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</a>|'
+        r'<div[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</div>',
+        re.IGNORECASE | re.DOTALL,
+    )
+    links = list(link_re.finditer(raw_html or ""))
+    snips = list(snip_re.finditer(raw_html or ""))
+    for idx, m in enumerate(links):
+        href = html.unescape(m.group(1)).strip()
+        if "uddg=" in href:
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(href).query)
+            if qs.get("uddg"):
+                href = qs["uddg"][0]
+        title = _strip_html(m.group(2))
+        snippet = ""
+        if idx < len(snips):
+            snippet = _strip_html(snips[idx].group(1) or snips[idx].group(2) or "")
+        if title and (snippet or href):
+            results.append({
+                "source": "DuckDuckGo",
+                "title": title,
+                "snippet": snippet[:450] if snippet else title,
+                "url": href,
+            })
+        if len(results) >= max_results:
+            break
+    return results
+
+
+def _http_get_text(url: str, timeout: float = 8.0) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": WEB_USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def web_lookup(query: str, max_results: int = 3, timeout: float = 8.0) -> List[Dict[str, str]]:
+    """Zero-API-key stdlib web lookup (Wikipedia API + DuckDuckGo Instant Answer / HTML)."""
+    q = (query or "").strip()
+    if not q:
+        return []
+
+    results: List[Dict[str, str]] = []
+    seen_titles = set()
+
+    # 1. Wikipedia opensearch + REST summary
+    try:
+        os_url = (
+            "https://en.wikipedia.org/w/api.php?action=opensearch&limit=2&namespace=0&format=json&search="
+            + urllib.parse.quote(q)
+        )
+        os_data = json.loads(_http_get_text(os_url, timeout=timeout))
+        titles = os_data[1] if isinstance(os_data, list) and len(os_data) > 1 and isinstance(os_data[1], list) else []
+        for wt in titles[:2]:
+            slug = urllib.parse.quote(str(wt).replace(" ", "_"), safe="")
+            sum_url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}"
+            try:
+                s_obj = json.loads(_http_get_text(sum_url, timeout=timeout))
+            except Exception:
+                continue
+            extract = str(s_obj.get("extract") or "").strip()
+            title = str(s_obj.get("title") or wt).strip()
+            page_url = str(
+                ((s_obj.get("content_urls") or {}).get("desktop") or {}).get("page")
+                or f"https://en.wikipedia.org/wiki/{slug}"
+            )
+            if extract and title.lower() not in seen_titles:
+                seen_titles.add(title.lower())
+                if len(extract) > 520:
+                    extract = extract[:517].rstrip() + "..."
+                results.append({
+                    "source": "Wikipedia",
+                    "title": title,
+                    "snippet": extract,
+                    "url": page_url,
+                })
+                if len(results) >= max_results:
+                    return results
+    except Exception:
+        pass
+
+    # 2. DuckDuckGo Instant Answer JSON
+    try:
+        ddg_url = (
+            "https://api.duckduckgo.com/?q="
+            + urllib.parse.quote(q)
+            + "&format=json&no_html=1&skip_disambig=1"
+        )
+        ddg_obj = json.loads(_http_get_text(ddg_url, timeout=timeout))
+        abs_txt = str(ddg_obj.get("AbstractText") or "").strip()
+        heading = str(ddg_obj.get("Heading") or q).strip()
+        abs_url = str(ddg_obj.get("AbstractURL") or "").strip()
+        if abs_txt and heading.lower() not in seen_titles:
+            seen_titles.add(heading.lower())
+            results.append({
+                "source": "DuckDuckGo",
+                "title": heading,
+                "snippet": abs_txt[:520],
+                "url": abs_url,
+            })
+        if len(results) < max_results:
+            for item in ddg_obj.get("RelatedTopics") or []:
+                if not isinstance(item, dict):
+                    continue
+                txt = str(item.get("Text") or "").strip()
+                first_url = str(item.get("FirstURL") or "").strip()
+                if txt:
+                    t_lbl = txt.split(" - ", 1)[0][:80]
+                    if t_lbl.lower() not in seen_titles:
+                        seen_titles.add(t_lbl.lower())
+                        results.append({
+                            "source": "DuckDuckGo",
+                            "title": t_lbl,
+                            "snippet": txt[:450],
+                            "url": first_url,
+                        })
+                if len(results) >= max_results:
+                    break
+    except Exception:
+        pass
+
+    # 3. DuckDuckGo HTML fallback when APIs returned nothing
+    if not results:
+        try:
+            html_url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(q)
+            raw_html = _http_get_text(html_url, timeout=timeout)
+            results.extend(_parse_ddg_html(raw_html, max_results=max_results))
+        except Exception:
+            pass
+
+    return results[:max_results]
+
+
+def print_web_sources(web_results: Sequence[Dict[str, str]], show_snippets: bool = False) -> None:
+    if not web_results:
+        print(f"{C_DIM}(No web lookup results retrieved; continuing with local vault only.){C_RESET}")
+        return
+    print(f"\n{C_MAGENTA}Web Sources:{C_RESET}")
+    for idx, item in enumerate(web_results, 1):
+        url_part = f" — {item['url']}" if item.get("url") else ""
+        print(f"  {C_BOLD}[W{idx}]{C_RESET} [{item.get('source', 'Web')}] {item.get('title', '')}{url_part}")
+        if show_snippets and item.get("snippet"):
+            print(f"      {item['snippet']}")
+
+
+def format_context_block(hits: Sequence[Tuple[float, Chunk]]) -> str:
+    blocks: List[str] = []
+    for idx, (_score, ch) in enumerate(hits, 1):
+        loc = f"L{ch.start_line}-L{ch.end_line}" if ch.end_line >= ch.start_line else f"L{ch.start_line}"
+        hdr = f"[File: {ch.rel_path} | Course: {ch.course} | Lines: {loc}]"
+        blocks.append(f"[{idx}] {hdr}\n{ch.text}")
+    return "\n\n---\n\n".join(blocks)
+
+
+def print_sources(hits: Sequence[Tuple[float, Chunk]], show_scores: bool = False) -> None:
+    if not hits:
+        print(f"{C_DIM}(No matching vault sources found.){C_RESET}")
+        return
+    print(f"\n{C_CYAN}Sources:{C_RESET}")
+    for idx, (score, ch) in enumerate(hits, 1):
+        sc_str = f" (score={score:.2f})" if show_scores else ""
+        print(f"  {C_BOLD}[{idx}]{C_RESET} {ch.citation}{sc_str}")
+
+
+def print_search_results(hits: Sequence[Tuple[float, Chunk]], query: str) -> None:
+    print(f"{C_CYAN}{C_BOLD}Search:{C_RESET} {query}")
+    if not hits:
+        print(f"{C_YELLOW}No matching passages found.{C_RESET}")
+        return
+    for idx, (score, ch) in enumerate(hits, 1):
+        print(f"\n{C_BOLD}[{idx}]{C_RESET} {C_GREEN}{ch.citation}{C_RESET}  {C_DIM}(score={score:.2f}){C_RESET}")
+        excerpt = ch.text.strip()
+        if len(excerpt) > 420:
+            excerpt = excerpt[:417].rstrip() + "..."
+        for ln in excerpt.splitlines():
+            print(f"    {ln}")
+
+
+def print_index_summary(index: VaultIndex) -> None:
+    scope = index.resolved_course or "All Courses"
+    if not index.resolved_course and os.path.isdir(index.concepts_dir):
+        scope += " + Concepts"
+    elif index.include_concepts and os.path.isdir(index.concepts_dir):
+        scope += " + Concepts"
+
+    cat_counts = Counter(f.category for f in index.files)
+    print(f"{C_CYAN}{C_BOLD}Vault Scope:{C_RESET} {scope}")
+    print(f"  Vault Dir : {index.vault_dir}")
+    print(f"  Files     : {len(index.files)}  |  Chunks: {len(index.chunks)}")
+    if cat_counts:
+        breakdown = ", ".join(f"{k}={v}" for k, v in sorted(cat_counts.items()))
+        print(f"  Breakdown : {breakdown}")
+
+    if not index.files:
+        print(f"{C_YELLOW}No Markdown or .txt transcript files indexed in this scope.{C_RESET}")
+        return
+
+    recent_files = sorted(index.files, key=lambda f: (-f.mtime, f.rel_path))
+    print(f"\n{C_BOLD}Indexed Files (newest first):{C_RESET}")
+    for f in recent_files[:25]:
+        dt = datetime.datetime.fromtimestamp(f.mtime).strftime("%Y-%m-%d")
+        print(f"  - [{f.category}] {f.rel_path} ({f.chunk_count} chunks, {dt})")
+    if len(recent_files) > 25:
+        print(f"  ... and {len(recent_files) - 25} more files")
+
+    recent_notes = [f for f in recent_files if f.category in ("note", "transcript", "concept")][:3]
+    if recent_notes:
+        print(f"\n{C_BOLD}Recent Note/Transcript Previews:{C_RESET}")
+        for f in recent_notes:
+            print(f"  {C_GREEN}{f.rel_path}{C_RESET}: {f.preview}")
+
+
+def print_focused_summary(ff: FocusedFile) -> None:
+    trunc_note = " (truncated to 12,000 words)" if ff.truncated else ""
+    print(f"{C_CYAN}{C_BOLD}Focused File:{C_RESET} {ff.rel_path}")
+    print(f"  Title  : {ff.title}")
+    print(f"  Words  : {ff.word_count:,}{trunc_note}  |  Lines: {ff.line_count}  |  Chunks: {len(ff.chunks)}")
+    prev = re.sub(r"\s+", " ", ff.text)[:220]
+    if prev:
+        print(f"  Preview: {prev}...")
+
+
+def format_web_block(web_results: Sequence[Dict[str, str]]) -> str:
+    blocks: List[str] = []
+    for idx, item in enumerate(web_results, 1):
+        url_line = f"\nURL: {item['url']}" if item.get("url") else ""
+        blocks.append(f"[W{idx}] ({item.get('source', 'Web')}) {item.get('title', '')}{url_line}\n{item.get('snippet', '')}")
+    return "\n\n---\n\n".join(blocks)
+
+
+def compute_optimal_num_ctx(
+    messages: Sequence[Dict[str, str]],
+    min_ctx: int = 2048,
+    max_ctx: int = 32768,
+) -> int:
+    """Estimate token usage and snap num_ctx to the smallest bucket to save RAM/KV cache."""
+    words = sum(len((m.get("content") or "").split()) for m in messages)
+    est = int(words * 1.45) + 1024
+    for bucket in (2048, 4096, 8192, 16384, 32768):
+        if bucket >= max(min_ctx, est):
+            return min(bucket, max_ctx)
+    return max_ctx
+
+
+def _course_dir_for(file_path: str) -> str:
+    """Walk up from a course file to its `Classes/<Course>/` folder (or '')."""
+    parent = os.path.dirname(os.path.abspath(os.path.expanduser(file_path)))
+    cur = parent
+    for _ in range(8):
+        if os.path.basename(os.path.dirname(cur)) == "Classes":
+            return cur
+        nxt = os.path.dirname(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return ""
+
+
+def legacy_summary_paths(file_path: str) -> List[str]:
+    """Old `Notes/<stem>-summary.md` locations kept readable for compatibility."""
+    abs_p = os.path.abspath(os.path.expanduser(file_path))
+    stem = os.path.splitext(os.path.basename(abs_p))[0]
+    parent = os.path.dirname(abs_p)
+    course_dir = _course_dir_for(abs_p)
+    if course_dir:
+        return [
+            os.path.join(course_dir, ".ai", "summaries", f"{stem}-summary.md"),
+            os.path.join(course_dir, "Notes", f"{stem}-summary.md"),
+        ]
+    return [os.path.join(parent, f"{stem}-summary.md")]
+
+
+def summary_path_for(file_path: str) -> str:
+    """Hidden, dedicated summary location so generated files never clutter Notes."""
+    abs_p = os.path.abspath(os.path.expanduser(file_path))
+    parent = os.path.dirname(abs_p)
+    stem = os.path.splitext(os.path.basename(abs_p))[0]
+    course_dir = _course_dir_for(abs_p)
+    if course_dir:
+        return os.path.join(course_dir, "AI", "summaries", f"{stem}-summary.md")
+    return os.path.join(parent, f"{stem}-summary.md")
+
+
+def read_cached_summary(file_path: str) -> Optional[Tuple[str, str, bool]]:
+    """Returns (summary_path, body_text, is_fresh) if a cached summary file exists."""
+    candidates = [summary_path_for(file_path), *legacy_summary_paths(file_path)]
+    sp = next((c for c in candidates if os.path.isfile(c)), "")
+    if not sp:
+        return None
+    try:
+        with open(sp, "r", encoding="utf-8", errors="replace") as f:
+            raw = f.read()
+        cur_sha = EmbeddingCache.file_sha256(file_path)
+    except OSError:
+        return None
+    meta, body, _bsl = parse_frontmatter(raw)
+    cached_sha = meta.get("source_sha256", "").strip()
+    is_fresh = bool(cached_sha and cached_sha == cur_sha and body.strip())
+    return sp, body.strip(), is_fresh
+
+
+def write_cached_summary(
+    file_path: str,
+    summary_text: str,
+    course: str,
+    model: str,
+) -> str:
+    sp = summary_path_for(file_path)
+    os.makedirs(os.path.dirname(sp), exist_ok=True)
+    stem = os.path.splitext(os.path.basename(file_path))[0]
+    sha = EmbeddingCache.file_sha256(file_path)
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    body = summary_text.strip()
+    if not body.startswith("# "):
+        body = f"# {stem} — Summary\n\n{body}"
+    content = (
+        "---\n"
+        f"course: {course or 'Vault'}\n"
+        "type: lecture-summary\n"
+        f"source_file: {os.path.basename(file_path)}\n"
+        f"source_sha256: {sha}\n"
+        f"model: {model}\n"
+        f"generated_at: {now_str}\n"
+        "---\n\n"
+        f"{body}\n"
+    )
+    tmp = f"{sp}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.replace(tmp, sp)
+    return sp
+
+
+def summarize_file_cached(
+    file_path: str,
+    index: VaultIndex,
+    session: Optional[Any],
+    model: str,
+    force: bool = False,
+    print_tokens: bool = True,
+    enable_thinking: bool = False,
+) -> Tuple[str, str, bool]:
+    """Return (summary_path, body_text, was_cached), generating via local LLM only when stale/missing."""
+    if not force:
+        cached = read_cached_summary(file_path)
+        if cached and cached[2]:
+            sp, body, _ = cached
+            if print_tokens:
+                print(f"{C_DIM}[Cached summary hit: {sp} — instant, 0 GPU]{C_RESET}", file=sys.stderr)
+                print(body)
+            return sp, body, True
+
+    if session is None:
+        raise RuntimeError("AI session required to generate summary.")
+    if not session.ensure_model(model):
+        raise RuntimeError(f"Model '{model}' not installed.")
+
+    ff = load_focused_file(file_path, index)
+    sum_q = (
+        "Summarize the main points of this document with clear headings:\n"
+        "1. Key Themes & Big Picture\n"
+        "2. Core Concepts, Figures & Terms\n"
+        "3. Key Examples, Categories & Critiques\n"
+        "4. 3 Likely Exam Questions"
+    )
+    if ff.word_count > MAP_REDUCE_WORD_THRESHOLD:
+        ans = run_map_reduce(
+            session=session,
+            model=model,
+            focused=ff,
+            question=sum_q,
+            course_scope=index.resolved_course,
+            print_reduce_tokens=print_tokens,
+            enable_thinking=enable_thinking,
+        )
+    else:
+        msgs = build_rag_messages(
+            sum_q,
+            [],
+            [],
+            index.resolved_course,
+            focused_file=ff,
+            web_results=None,
+        )
+        if print_tokens:
+            print("")
+        ans = session.chat_stream(
+            msgs,
+            model=model,
+            temperature=0.1,
+            print_tokens=print_tokens,
+            num_ctx=compute_optimal_num_ctx(msgs, min_ctx=4096),
+            enable_thinking=enable_thinking,
+        )
+    if not ans:
+        raise RuntimeError(f"Empty summary returned for {file_path}")
+    sp = write_cached_summary(file_path, ans, index.resolved_course or "Vault", model)
+    return sp, ans, False
+
+
+def load_course_progress(course_name: str, db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
+    """Read completed & upcoming tasks for a course from todos.db (read-only WAL)."""
+    out: Dict[str, Any] = {
+        "completed_tasks": [],
+        "upcoming_tasks": [],
+        "completed_slugs": [],
+    }
+    if not course_name or not db_path or not os.path.isfile(db_path):
+        return out
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+        conn.row_factory = sqlite3.Row
+    except sqlite3.Error:
+        try:
+            conn = sqlite3.connect(db_path, timeout=3.0)
+            conn.row_factory = sqlite3.Row
+        except sqlite3.Error:
+            return out
+    try:
+        has_tasks = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'"
+        ).fetchone()
+        if not has_tasks:
+            return out
+        rows = conn.execute(
+            """
+            SELECT t.id, t.title, t.completed, t.due_epoch, t.has_time, cl.slug
+            FROM tasks t
+            LEFT JOIN canvas_links cl ON cl.task_id = t.id
+            WHERE LOWER(t.tag) = LOWER(?) AND t.parent_id IS NULL
+            ORDER BY t.completed ASC, COALESCE(t.due_epoch, 9999999999) ASC
+            """,
+            (course_name,),
+        ).fetchall()
+        for r in rows:
+            due_str = ""
+            if r["due_epoch"]:
+                fmt = "%Y-%m-%d %H:%M" if r["has_time"] else "%Y-%m-%d"
+                due_str = datetime.datetime.fromtimestamp(int(r["due_epoch"])).strftime(fmt)
+            entry = {"id": int(r["id"]), "title": str(r["title"]), "due": due_str}
+            if r["completed"]:
+                out["completed_tasks"].append(entry)
+                if r["slug"]:
+                    out["completed_slugs"].append(str(r["slug"]))
+            else:
+                out["upcoming_tasks"].append(entry)
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+    return out
+
+
+def load_all_completed_slugs(db_path: str = DEFAULT_DB_PATH) -> List[str]:
+    if not db_path or not os.path.isfile(db_path):
+        return []
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+    except sqlite3.Error:
+        try:
+            conn = sqlite3.connect(db_path, timeout=3.0)
+        except sqlite3.Error:
+            return []
+    try:
+        has_tables = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('tasks', 'canvas_links')"
+        ).fetchone()
+        if not has_tables or int(has_tables[0]) < 2:
+            return []
+        rows = conn.execute(
+            """
+            SELECT cl.slug
+            FROM tasks t
+            JOIN canvas_links cl ON cl.task_id = t.id
+            WHERE t.completed = 1 AND cl.slug != ''
+            """
+        ).fetchall()
+        return [str(r[0]) for r in rows if r[0]]
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
+def format_course_progress_block(course_name: str, prog: Dict[str, Any]) -> str:
+    comp = prog.get("completed_tasks") or []
+    up = prog.get("upcoming_tasks") or []
+    if not comp and not up:
+        return ""
+    lines = [f"[Course Progress from todos.db — {course_name}]"]
+    lines.append(f"Completed ({len(comp)}):")
+    for t in comp[:15]:
+        lines.append(f"  - [x] {t['title']}" + (f" (due {t['due']})" if t["due"] else ""))
+    lines.append(f"Open / Upcoming ({len(up)}):")
+    for t in up[:15]:
+        lines.append(f"  - [ ] {t['title']}" + (f" (due {t['due']})" if t["due"] else ""))
+    return "\n".join(lines)
+
+
+def build_rag_messages(
+    question: str,
+    hits: Sequence[Tuple[float, Chunk]],
+    history: Sequence[Dict[str, str]],
+    course_scope: Optional[str],
+    focused_file: Optional[FocusedFile] = None,
+    web_results: Optional[Sequence[Dict[str, str]]] = None,
+    progress_block: str = "",
+) -> List[Dict[str, str]]:
+    scope_lbl = f"course {course_scope}" if course_scope else "the user's Obsidian vault"
+    has_web = bool(web_results)
+    if focused_file is not None:
+        cite_rule = (
+            "Answer thoroughly using the provided full document"
+            + (" and the supplemental web lookup results (cite external web facts as [W1], [W2])." if has_web else ".")
+        )
+    else:
+        cite_rule = (
+            "Answer using ONLY the provided vault excerpts"
+            + (" and the supplemental web lookup results. Cite vault excerpts as [1], [2] and web results as [W1], [W2]." if has_web else ". Cite exact excerpt numbers like [1] or [2] inline when making factual claims.")
+        )
+
+    sys_prompt = (
+        f"You are a concise, accurate study assistant for {scope_lbl}.\n"
+        f"{cite_rule}\n"
+        f"{GROUNDED_RULES}"
+    )
+    msgs: List[Dict[str, str]] = [{"role": "system", "content": sys_prompt}]
+    for h in history[-8:]:
+        msgs.append(h)
+
+    parts: List[str] = []
+    if focused_file is not None:
+        parts.append(
+            f"[File: {focused_file.rel_path} | Course: {course_scope or 'Vault'} | Words: {focused_file.word_count:,}]\n"
+            f"{focused_file.text}"
+        )
+    else:
+        ctx = format_context_block(hits) if hits else "(No relevant excerpts found in the vault.)"
+        parts.append(f"Vault Excerpts:\n{ctx}")
+
+    if progress_block:
+        parts.append(progress_block)
+
+    if web_results:
+        parts.append(f"Web Context:\n{format_web_block(web_results)}")
+
+    parts.append(f"Question: {question}")
+    msgs.append({"role": "user", "content": "\n\n".join(parts)})
+    return msgs
+
+
+def split_text_for_map_reduce(
+    text: str,
+    section_words: int = MAP_SECTION_WORDS,
+    overlap_words: int = MAP_OVERLAP_WORDS,
+) -> List[str]:
+    """Split a long document sequentially into ~700-word sections with ~100-word overlap."""
+    lines = (text or "").splitlines()
+    segments = _split_long_block(
+        lines,
+        1,
+        target_words=section_words,
+        overlap_words=overlap_words,
+    )
+    return [seg_text for seg_text, _sl, _el in segments if seg_text.strip()]
+
+
+def run_map_reduce(
+    session: Any,
+    model: str,
+    focused: FocusedFile,
+    question: str,
+    course_scope: Optional[str],
+    web_results: Optional[Sequence[Dict[str, str]]] = None,
+    print_reduce_tokens: bool = True,
+    enable_thinking: bool = False,
+) -> str:
+    """Two-pass chronological map-reduce summarization for long transcripts/notes."""
+    sections = split_text_for_map_reduce(focused.text)
+    if not sections:
+        sections = [focused.text]
+
+    total = len(sections)
+    map_extracts: List[str] = []
+    file_hdr = f"[File: {focused.rel_path} | Course: {course_scope or 'Vault'}]"
+
+    for idx, sec in enumerate(sections, 1):
+        print(f"{C_DIM}[Map {idx}/{total}] Extracting key points from {focused.rel_path}...{C_RESET}", file=sys.stderr)
+        map_msgs = [
+            {
+                "role": "system",
+                "content": (
+                    "You are extracting factual study notes from ONE chronological section of a lecture/note.\n"
+                    f"{GROUNDED_RULES}\n"
+                    "Extract 4 to 7 concise, information-dense bullet points covering ALL distinct ideas, named figures, "
+                    "categories/lists, critiques, and concrete examples in this section. Preserve exact names and terms "
+                    "written in the text even if any look misspelled."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"{file_hdr} (Section {idx}/{total})\n\n{sec}",
+            },
+        ]
+        extract = session.chat_stream(
+            map_msgs,
+            model=model,
+            temperature=0.1,
+            print_tokens=False,
+            num_ctx=4096,
+            num_predict=360,
+            enable_thinking=False,
+        )
+        if extract:
+            map_extracts.append(f"### Section {idx}/{total}\n{extract}")
+
+    combined_notes = "\n\n".join(map_extracts) if map_extracts else focused.text
+    reduce_parts = [f"{file_hdr} (Words: {focused.word_count:,})\n\nChronological Section Extracts:\n{combined_notes}"]
+    if web_results:
+        reduce_parts.append(f"Web Context:\n{format_web_block(web_results)}")
+    reduce_parts.append(f"User Request: {question}")
+
+    reduce_msgs = [
+        {
+            "role": "system",
+            "content": (
+                f"You are synthesizing a comprehensive, well-structured answer from chronological section extracts of {focused.rel_path}.\n"
+                f"{GROUNDED_RULES}\n"
+                "Represent EVERY section equally from start to finish without skipping middle or ending topics. "
+                "Organize clearly with headings/bullets, preserve the document's actual examples and categories, and do NOT invent "
+                "outside franchises or course grading policies unless explicitly present."
+            ),
+        },
+        {
+            "role": "user",
+            "content": "\n\n".join(reduce_parts),
+        },
+    ]
+    if print_reduce_tokens:
+        print("")
+    return session.chat_stream(
+        reduce_msgs,
+        model=model,
+        temperature=0.1,
+        print_tokens=print_reduce_tokens,
+        num_ctx=compute_optimal_num_ctx(reduce_msgs, min_ctx=4096, max_ctx=32768),
+        enable_thinking=enable_thinking,
+    )
+
+
+def run_quiz_session(
+    index: VaultIndex,
+    session: Optional[Any],
+    model: str,
+    num_questions: int,
+    topic: str = "",
+    search_only: bool = False,
+    focused_file: Optional[FocusedFile] = None,
+    completed_only: bool = False,
+    db_path: str = DEFAULT_DB_PATH,
+    enable_thinking: bool = True,
+) -> int:
+    completed_slugs: Optional[List[str]] = None
+    if completed_only:
+        if index.resolved_course:
+            prog = load_course_progress(index.resolved_course, db_path=db_path)
+            completed_slugs = prog.get("completed_slugs") or []
+        else:
+            completed_slugs = load_all_completed_slugs(db_path=db_path)
+
+    if focused_file is not None:
+        if topic.strip():
+            hits = index.retrieve(
+                topic.strip(),
+                top_k=max(num_questions * 2, 8),
+                max_chars=24000,
+                chunks_override=focused_file.chunks,
+            )
+            chunks = [ch for _, ch in hits][:num_questions]
+        else:
+            chunks = select_even_chunks(focused_file.chunks, num_questions)
+    else:
+        chunks = index.select_quiz_chunks(
+            num_questions=num_questions,
+            topic=topic,
+            completed_slugs=completed_slugs,
+        )
+
+    if not chunks:
+        print(f"{C_YELLOW}No notes, transcripts, or course docs found to generate quiz questions.{C_RESET}")
+        return 0 if search_only else 1
+
+    if search_only:
+        hdr = f"Quiz Source Selection ({len(chunks)} chunks" + (f", file: {focused_file.rel_path}" if focused_file else "") + ")"
+        print(f"{C_CYAN}{C_BOLD}{hdr}:{C_RESET}")
+        for idx, ch in enumerate(chunks, 1):
+            print(f"\n{C_BOLD}[Q{idx}]{C_RESET} {C_GREEN}{ch.citation}{C_RESET}")
+            excerpt = ch.text.strip()
+            if len(excerpt) > 360:
+                excerpt = excerpt[:357].rstrip() + "..."
+            for ln in excerpt.splitlines():
+                print(f"    {ln}")
+        return 0
+
+    assert session is not None
+    if not session.ensure_model(model):
+        return 1
+
+    scope = focused_file.rel_path if focused_file else (index.resolved_course or "Vault")
+    print(f"\n{C_CYAN}{C_BOLD}━━━ Active-Recall Quiz: {scope} ({len(chunks)} questions, model: {model}) ━━━{C_RESET}")
+    print(f"{C_DIM}Type your answer, or 'hint', 'skip', or 'quit'.{C_RESET}")
+
+    asked = 0
+    correct = 0
+    partial = 0
+    review_items: List[Tuple[str, str]] = []
+
+    for q_num, ch in enumerate(chunks, 1):
+        q_prompt = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a strict, encouraging college tutor running an active-recall quiz. "
+                    "Write ONE specific, clear question testable from the excerpt below. "
+                    "Do NOT include the answer, hints, or multiple-choice options unless the excerpt is trivial. "
+                    "Output only the question text."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"Source ({ch.citation}):\n{ch.text}",
+            },
+        ]
+        print(f"\n{C_BOLD}Question {q_num}/{len(chunks)}{C_RESET} {C_DIM}({ch.rel_path}){C_RESET}")
+        try:
+            question_text = session.chat_stream(
+                q_prompt,
+                model=model,
+                temperature=0.3,
+                print_tokens=True,
+                enable_thinking=enable_thinking,
+            )
+        except Exception as exc:
+            print(f"{C_RED}Error generating question:{C_RESET} {exc}", file=sys.stderr)
+            break
+
+        if not question_text:
+            continue
+
+        while True:
+            try:
+                user_ans = input(f"\n{C_CYAN}Your answer (or 'hint' / 'skip' / 'quit'): {C_RESET}").strip()
+            except (EOFError, KeyboardInterrupt):
+                user_ans = "quit"
+
+            low = user_ans.lower()
+            if low in ("quit", "/quit", "q", "/q", "exit", "/exit"):
+                print(f"\n{C_YELLOW}Quiz ended early.{C_RESET}")
+                _print_quiz_summary(asked, correct, partial, review_items)
+                return 0
+            if low in ("hint", "/hint"):
+                hint_msgs = [
+                    {
+                        "role": "system",
+                        "content": "Give a single short 1-sentence hint based strictly on the excerpt without revealing the full answer.",
+                    },
+                    {
+                        "role": "user",
+                        "content": f"Excerpt:\n{ch.text}\n\nQuestion: {question_text}",
+                    },
+                ]
+                print(f"{C_YELLOW}Hint:{C_RESET} ", end="", flush=True)
+                session.chat_stream(hint_msgs, model=model, temperature=0.2, print_tokens=True, enable_thinking=False)
+                continue
+            if low in ("skip", "/skip", ""):
+                asked += 1
+                ans_msgs = [
+                    {
+                        "role": "system",
+                        "content": "Give a concise 2-3 sentence ideal answer grounded strictly in the excerpt.",
+                    },
+                    {
+                        "role": "user",
+                        "content": f"Excerpt:\n{ch.text}\n\nQuestion: {question_text}",
+                    },
+                ]
+                print(f"{C_YELLOW}Model Answer:{C_RESET} ", end="", flush=True)
+                session.chat_stream(ans_msgs, model=model, temperature=0.2, print_tokens=True, enable_thinking=enable_thinking)
+                print(f"{C_DIM}Source: {ch.citation}{C_RESET}")
+                review_items.append((question_text, ch.citation))
+                break
+
+            asked += 1
+            grade_msgs = [
+                {
+                    "role": "system",
+                    "content": (
+                        "Grade the student's answer strictly against the provided excerpt.\n"
+                        "Start your response with exactly one line:\n"
+                        "Verdict: Correct\n"
+                        "or\n"
+                        "Verdict: Partially Correct\n"
+                        "or\n"
+                        "Verdict: Needs Review\n\n"
+                        "Then give 1-2 sentences of specific feedback and a concise ideal answer."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Excerpt ({ch.citation}):\n{ch.text}\n\n"
+                        f"Question: {question_text}\n\n"
+                        f"Student Answer: {user_ans}"
+                    ),
+                },
+            ]
+            print("")
+            feedback = session.chat_stream(
+                grade_msgs,
+                model=model,
+                temperature=0.1,
+                print_tokens=True,
+                enable_thinking=enable_thinking,
+            )
+            print(f"{C_DIM}Source: {ch.citation}{C_RESET}")
+
+            first_line = (feedback.splitlines()[0] if feedback else "").lower()
+            if "partially correct" in first_line:
+                partial += 1
+                review_items.append((question_text, ch.citation))
+            elif "correct" in first_line and "needs review" not in first_line:
+                correct += 1
+            else:
+                review_items.append((question_text, ch.citation))
+            break
+
+    _print_quiz_summary(asked, correct, partial, review_items)
+    return 0
+
+
+def _print_quiz_summary(
+    asked: int,
+    correct: int,
+    partial: int,
+    review_items: Sequence[Tuple[str, str]],
+) -> None:
+    print(f"\n{C_GREEN}{C_BOLD}━━━ Quiz Summary ━━━{C_RESET}")
+    if asked == 0:
+        print("  No questions answered.")
+        return
+    score_pts = correct + 0.5 * partial
+    print(f"  Answered : {asked}  |  Correct: {correct}  |  Partial: {partial}  |  Score: {score_pts:.1f}/{asked}")
+    if review_items:
+        print(f"\n{C_YELLOW}Sections to Review:{C_RESET}")
+        for q_txt, cit in review_items:
+            short_q = q_txt.replace("\n", " ")
+            if len(short_q) > 78:
+                short_q = short_q[:75] + "..."
+            print(f"  - {cit}")
+            print(f"    {C_DIM}{short_q}{C_RESET}")
+
+
+def print_repl_help() -> None:
+    print(
+        f"\n{C_BOLD}Commands:{C_RESET}\n"
+        "  /file [id|name|off]  Focus a full note/transcript (up to 12k words), list files, or clear\n"
+        "  /sum [id|name]       Summarize focused file (or newest note/transcript)\n"
+        "  /web <query>         Fetch Wikipedia/DDG facts + combine with vault context\n"
+        "  /sources             Show retrieved chunks from the last answer\n"
+        "  /search <query>      Offline BM25 search without invoking Ollama\n"
+        "  /course <CODE|all>   Switch course scope\n"
+        "  /quiz [topic]        Start an active-recall quiz in current scope/file\n"
+        "  /clear               Clear conversation history\n"
+        "  /quit                Exit vault-ask\n"
+    )
+
+
+def _compute_focus_num_ctx(ff: Optional[FocusedFile]) -> Optional[int]:
+    if ff is None:
+        return None
+    return min(32768, max(16384, int(ff.word_count * 1.5) + 2048))
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    signal.signal(signal.SIGHUP, lambda *_: os._exit(0))
+
+    parser = argparse.ArgumentParser(
+        prog="vault-ask",
+        description="Zero-daemon Local Vault RAG Q&A and Active-Recall Quiz CLI",
+    )
+    parser.add_argument("question", nargs="*", help="Question (or quiz topic with --quiz)")
+    parser.add_argument("--course", help="Scope retrieval/quiz to ~/vault/Classes/<CODE>/")
+    parser.add_argument("--file", dest="focus_file", help="Focus an entire note or transcript (up to 12,000 words)")
+    parser.add_argument("--web", action="store_true", help="Augment answer with Wikipedia/DuckDuckGo web lookup")
+    parser.add_argument("--include-concepts", action="store_true", help="Also include ~/vault/Concepts/")
+    parser.add_argument("--search-only", action="store_true", help="Offline BM25 retrieval only (no ollama)")
+    parser.add_argument("--sources", action="store_true", help="Print retrieved source chunks & citations")
+    parser.add_argument("--quiz", action="store_true", help="Run interactive 1-question-at-a-time active-recall quiz")
+    parser.add_argument("-n", "--questions", type=int, default=5, help="Number of quiz questions (default: 5)")
+    parser.add_argument("--backend", choices=["auto", "mlx", "ollama"], help="Inference backend (default: auto)")
+    parser.add_argument("--model", help="Override model ID (default: mlx-community/Qwen3.5-4B-4bit or qwen2.5:7b)")
+    parser.add_argument("--thinking", choices=["auto", "on", "off"], help="Reasoning <think> mode (default: auto)")
+    parser.add_argument("--warm", action="store_true", help="Pre-warm local AI server in background & exit")
+    parser.add_argument("--idle-timeout", type=int, default=DEFAULT_IDLE_TIMEOUT, help="Idle seconds before warm server exits (default: 180)")
+    parser.add_argument("--warm-daemon", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--embed-model", help="Override Ollama embedding model (default: nomic-embed-text)")
+    parser.add_argument("--embed-cache", default=DEFAULT_EMBED_CACHE, help="Override SQLite embedding cache path")
+    parser.add_argument("--no-embeddings", action="store_true", help="Disable hybrid vector retrieval (use pure BM25)")
+    parser.add_argument("--top-k", type=int, default=6, help="Max retrieved chunks (default: 6)")
+    parser.add_argument("--max-chars", type=int, default=6500, help="Context character budget (default: 6500)")
+    parser.add_argument("--once", action="store_true", help="Exit immediately after answering a single question")
+    parser.add_argument("--summarize-file", help="Summarize file with SHA-256 caching to <Course>/AI/summaries/<stem>-summary.md")
+    parser.add_argument("--summarize-missing", action="store_true", help="Generate cached summaries for all unsummarized transcripts")
+    parser.add_argument("--force-summary", action="store_true", help="Regenerate cached summary even if source SHA-256 matches")
+    parser.add_argument("--completed", action="store_true", help="Quiz mode: include completed assignments from todos.db + notes/transcripts")
+    parser.add_argument("--vault-dir", help="Override ~/vault/Classes directory")
+    parser.add_argument("--concepts-dir", default=DEFAULT_CONCEPTS_DIR, help="Override ~/vault/Concepts directory")
+    parser.add_argument("--db-path", default=DEFAULT_DB_PATH, help="Override todos.db path")
+    parser.add_argument("--config", default=DEFAULT_CONFIG_PATH, help="Override config.env path")
+    args = parser.parse_args(argv)
+
+    cfg = load_env_config(os.path.expanduser(args.config))
+    rt = resolve_runtime_settings(
+        cfg=cfg,
+        args_backend=args.backend,
+        args_model=args.model,
+        args_thinking=args.thinking,
+    )
+    if args.warm_daemon:
+        return run_warm_daemon(rt, idle_timeout=args.idle_timeout)
+    if args.warm:
+        return trigger_warm_background(rt, config_path=os.path.expanduser(args.config), idle_timeout=args.idle_timeout)
+
+    vault_dir = os.path.expanduser(
+        args.vault_dir or cfg.get("STUDY_DESK_VAULT_DIR") or cfg.get("COURSE_VAULT_DIR") or DEFAULT_VAULT_DIR
+    )
+    concepts_dir = os.path.expanduser(args.concepts_dir)
+    db_path = os.path.expanduser(args.db_path or cfg.get("TODO_DB_PATH") or DEFAULT_DB_PATH)
+    keep_alive = rt["keep_alive"]
+    model = rt["model"]
+    embed_model = args.embed_model or rt["embed_model"]
+    embed_cache_path = os.path.expanduser(args.embed_cache)
+    chat_thinking = resolve_thinking_flag(rt["thinking"], is_quiz=False)
+    quiz_thinking = resolve_thinking_flag(rt["thinking"], is_quiz=True)
+
+    index = VaultIndex(
+        vault_dir=vault_dir,
+        concepts_dir=concepts_dir,
+        course=args.course,
+        include_concepts=args.include_concepts,
+    )
+    try:
+        index.build()
+    except ValueError as exc:
+        print(f"{C_RED}Error:{C_RESET} {exc}", file=sys.stderr)
+        return 1
+
+    focused: Optional[FocusedFile] = None
+    explicit_focus = False
+    scoped_chunks: Optional[List[Chunk]] = None
+    if args.focus_file:
+        explicit_focus = True
+        resolved_fp = resolve_file_arg(args.focus_file, index)
+        if not resolved_fp:
+            print(f"{C_RED}Error:{C_RESET} File not found: {args.focus_file}", file=sys.stderr)
+            return 1
+        try:
+            focused = load_focused_file(resolved_fp, index)
+        except (OSError, ValueError) as exc:
+            print(f"{C_RED}Error:{C_RESET} {exc}", file=sys.stderr)
+            return 1
+
+    query_text = " ".join(args.question).strip()
+
+    # Filename-aware auto-scoping when --file is not explicitly provided
+    if not explicit_focus and query_text:
+        matched_files = detect_referenced_files(query_text, index)
+        if len(matched_files) == 1:
+            try:
+                focused = load_focused_file(matched_files[0].file_path, index)
+                print(f"{C_DIM}[Auto-scoped to: {focused.rel_path}]{C_RESET}", file=sys.stderr)
+            except (OSError, ValueError):
+                focused = None
+        elif len(matched_files) > 1:
+            matched_paths = {m.file_path for m in matched_files}
+            scoped_chunks = [ch for ch in index.chunks if ch.file_path in matched_paths]
+            labels = ", ".join(m.rel_path for m in matched_files[:3])
+            print(f"{C_DIM}[Auto-scoped to matched files: {labels}]{C_RESET}", file=sys.stderr)
+
+    # Offline search-only mode (never invokes Ollama)
+    if args.search_only:
+        if args.quiz:
+            return run_quiz_session(
+                index=index,
+                session=None,
+                model=model,
+                num_questions=max(1, args.questions),
+                topic=query_text,
+                search_only=True,
+                focused_file=focused,
+                completed_only=args.completed,
+                db_path=db_path,
+            )
+        if focused is not None and (not query_text or is_summary_intent(query_text)):
+            print_focused_summary(focused)
+            return 0
+        if not query_text:
+            print_index_summary(index)
+            return 0
+        chunk_pool = focused.chunks if focused is not None else scoped_chunks
+        hits = index.retrieve(
+            query_text,
+            top_k=max(1, args.top_k),
+            max_chars=max(500, args.max_chars),
+            chunks_override=chunk_pool,
+        )
+        print_search_results(hits, query_text)
+        if args.web:
+            wres = web_lookup(query_text)
+            print_web_sources(wres, show_snippets=True)
+        return 0
+
+    # Batch / cached file summary modes
+    if args.summarize_file:
+        target_fp = resolve_file_arg(args.summarize_file, index)
+        if not target_fp:
+            print(f"{C_RED}Error:{C_RESET} File not found: {args.summarize_file}", file=sys.stderr)
+            return 1
+        if not args.force_summary:
+            cached = read_cached_summary(target_fp)
+            if cached and cached[2]:
+                sp, body, _ = cached
+                print(f"{C_DIM}[Cached summary hit: {sp} — instant, 0 GPU]{C_RESET}", file=sys.stderr)
+                print(body)
+                return 0
+        try:
+            with create_session(rt) as session:
+                sp, _body, _hit = summarize_file_cached(
+                    target_fp, index, session, model, force=args.force_summary, print_tokens=True, enable_thinking=False
+                )
+                session.unload_model(model)
+                print(f"\n{C_GREEN}Saved summary:{C_RESET} {sp}", file=sys.stderr)
+                return 0
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"{C_RED}Error:{C_RESET} {exc}", file=sys.stderr)
+            return 1
+
+    if args.summarize_missing:
+        transcripts = [
+            f for f in sorted(index.files, key=lambda x: (-x.mtime, x.rel_path))
+            if f.file_path.lower().endswith(".txt") and not f.file_path.lower().endswith("-summary.md")
+        ]
+        if not transcripts:
+            print(f"{C_YELLOW}No .txt transcripts found in scope.{C_RESET}")
+            return 0
+        stale: List[FileRecord] = []
+        fresh_cnt = 0
+        for tr in transcripts:
+            cached = None if args.force_summary else read_cached_summary(tr.file_path)
+            if cached and cached[2]:
+                fresh_cnt += 1
+            else:
+                stale.append(tr)
+        if not stale:
+            print(f"{C_GREEN}All {fresh_cnt} transcript(s) already have fresh cached summaries.{C_RESET}")
+            return 0
+        print(f"{C_CYAN}Summarizing {len(stale)} transcript(s) ({fresh_cnt} already cached)...{C_RESET}")
+        done_cnt = 0
+        try:
+            with create_session(rt) as session:
+                if not session.ensure_model(model):
+                    return 1
+                for idx_t, tr in enumerate(stale, 1):
+                    print(f"\n{C_BOLD}[{idx_t}/{len(stale)}] {tr.rel_path}{C_RESET}")
+                    sp, _body, _hit = summarize_file_cached(
+                        tr.file_path, index, session, model, force=args.force_summary, print_tokens=False, enable_thinking=False
+                    )
+                    done_cnt += 1
+                    print(f"  {C_GREEN}Saved:{C_RESET} {sp}")
+                session.unload_model(model)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"{C_RED}Error:{C_RESET} {exc}", file=sys.stderr)
+            return 1
+        print(f"\n{C_GREEN}Complete:{C_RESET} generated {done_cnt} summary file(s), skipped {fresh_cnt} fresh cache(s).")
+        return 0
+
+    if not index.chunks and focused is None:
+        scope_lbl = index.resolved_course or vault_dir
+        print(f"{C_YELLOW}No indexable Markdown or .txt transcript files found in {scope_lbl}.{C_RESET}")
+        return 1
+
+    # Quiz mode
+    if args.quiz:
+        try:
+            with create_session(rt) as session:
+                rc = run_quiz_session(
+                    index=index,
+                    session=session,
+                    model=model,
+                    num_questions=max(1, args.questions),
+                    topic=query_text,
+                    search_only=False,
+                    focused_file=focused,
+                    completed_only=args.completed,
+                    db_path=db_path,
+                    enable_thinking=quiz_thinking,
+                )
+                session.unload_model(model)
+                return rc
+        except RuntimeError as exc:
+            print(f"{C_RED}Error:{C_RESET} {exc}", file=sys.stderr)
+            return 1
+
+    # Q&A mode (single-shot + optional interactive follow-up)
+    history: List[Dict[str, str]] = []
+    last_hits: List[Tuple[float, Chunk]] = []
+    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+
+    try:
+        with create_session(rt) as session:
+            def answer_turn(q: str, use_web: bool = False, force_summary: bool = False) -> None:
+                nonlocal last_hits, focused, scoped_chunks
+                turn_focused = focused
+                turn_pool = scoped_chunks
+
+                # Check per-turn filename auto-scoping in interactive mode when no file is pinned
+                if not explicit_focus and focused is None:
+                    matched = detect_referenced_files(q, index)
+                    if len(matched) == 1:
+                        try:
+                            turn_focused = load_focused_file(matched[0].file_path, index)
+                            print(f"{C_DIM}[Auto-scoped to: {turn_focused.rel_path}]{C_RESET}", file=sys.stderr)
+                        except (OSError, ValueError):
+                            turn_focused = None
+                    elif len(matched) > 1:
+                        mpaths = {m.file_path for m in matched}
+                        turn_pool = [ch for ch in index.chunks if ch.file_path in mpaths]
+
+                wres: List[Dict[str, str]] = []
+                if use_web:
+                    wres = web_lookup(q)
+
+                summary_mode = force_summary or is_summary_intent(q)
+                if (
+                    turn_focused is not None
+                    and not turn_focused.file_path.lower().endswith("-summary.md")
+                    and summary_mode
+                    and not args.force_summary
+                    and not use_web
+                ):
+                    cached = read_cached_summary(turn_focused.file_path)
+                    if cached and cached[2]:
+                        sp, body, _ = cached
+                        print(f"{C_DIM}[Cached summary hit: {sp} — instant, 0 GPU]{C_RESET}", file=sys.stderr)
+                        print(f"\n{body}")
+                        print(f"\n{C_CYAN}Source:{C_RESET} {turn_focused.rel_path} (cached summary)")
+                        history.append({"role": "user", "content": q})
+                        history.append({"role": "assistant", "content": body})
+                        return
+
+                if not session.ensure_model(model):
+                    raise RuntimeError(f"Ollama model '{model}' not installed.")
+
+                if (
+                    turn_focused is not None
+                    and turn_focused.word_count > MAP_REDUCE_WORD_THRESHOLD
+                    and (summary_mode or turn_focused.word_count > 6000)
+                ):
+                    last_hits = []
+                    ans = run_map_reduce(
+                        session=session,
+                        model=model,
+                        focused=turn_focused,
+                        question=q,
+                        course_scope=index.resolved_course,
+                        web_results=wres,
+                        enable_thinking=chat_thinking,
+                    )
+                    print(f"\n{C_CYAN}Source:{C_RESET} {turn_focused.rel_path} ({turn_focused.word_count:,} words, map-reduce)")
+                    if use_web:
+                        print_web_sources(wres, show_snippets=False)
+                    if ans:
+                        history.append({"role": "user", "content": q})
+                        history.append({"role": "assistant", "content": ans})
+                    return
+
+                progress_blk = ""
+                if index.resolved_course and PROGRESS_QUERY_RE.search(q):
+                    prog = load_course_progress(index.resolved_course, db_path=db_path)
+                    progress_blk = format_course_progress_block(index.resolved_course, prog)
+
+                if turn_focused is not None:
+                    last_hits = []
+                    if args.sources:
+                        print(f"\n{C_CYAN}Focused File:{C_RESET} {turn_focused.rel_path} ({turn_focused.word_count:,} words)")
+                else:
+                    if args.no_embeddings:
+                        last_hits = index.retrieve(
+                            q,
+                            top_k=max(1, args.top_k),
+                            max_chars=max(500, args.max_chars),
+                            chunks_override=turn_pool,
+                        )
+                    else:
+                        last_hits = index.retrieve_hybrid(
+                            q,
+                            session=session,
+                            embed_model=embed_model,
+                            cache_path=embed_cache_path,
+                            top_k=max(1, args.top_k),
+                            max_chars=max(500, args.max_chars),
+                            chunks_override=turn_pool,
+                        )
+                    if args.sources:
+                        print_sources(last_hits, show_scores=True)
+
+                msgs = build_rag_messages(
+                    q,
+                    last_hits,
+                    history,
+                    index.resolved_course,
+                    focused_file=turn_focused,
+                    web_results=wres,
+                    progress_block=progress_blk,
+                )
+                print("")
+                ans = session.chat_stream(
+                    msgs,
+                    model=model,
+                    temperature=0.1,
+                    print_tokens=True,
+                    num_ctx=_compute_focus_num_ctx(turn_focused),
+                    enable_thinking=chat_thinking,
+                )
+                if not args.sources:
+                    if turn_focused is not None:
+                        print(f"\n{C_CYAN}Source:{C_RESET} {turn_focused.rel_path} ({turn_focused.word_count:,} words)")
+                    elif last_hits:
+                        print_sources(last_hits, show_scores=False)
+                if use_web:
+                    print_web_sources(wres, show_snippets=False)
+                if ans:
+                    history.append({"role": "user", "content": q})
+                    history.append({"role": "assistant", "content": ans})
+
+            if query_text:
+                answer_turn(query_text, use_web=args.web)
+                if args.once or not is_tty:
+                    session.unload_model(model)
+                    return 0
+
+            if not session.ensure_model(model):
+                return 1
+
+            if not is_tty:
+                if focused is not None:
+                    print_focused_summary(focused)
+                else:
+                    print_index_summary(index)
+                return 0
+
+            scope_lbl = index.resolved_course or "All Courses + Concepts"
+            focus_banner = f" · focus={os.path.basename(focused.file_path)}" if focused else ""
+            print(
+                f"\n{C_CYAN}{C_BOLD}vault-ask{C_RESET} {C_DIM}({scope_lbl} · {len(index.files)} files"
+                f"{focus_banner} · model={model} · /help for commands){C_RESET}"
+            )
+            if focused is not None:
+                print(
+                    f"{C_GREEN}Full-file focus:{C_RESET} {focused.rel_path} "
+                    f"({focused.word_count:,} words; type /sum to summarize or /file off to exit)"
+                )
+
+            while True:
+                prompt_tag = f"[{os.path.basename(focused.file_path)}] " if focused else ""
+                try:
+                    line = input(f"\n{C_CYAN}Ask {prompt_tag}> {C_RESET}").strip()
+                except (EOFError, KeyboardInterrupt):
+                    print("")
+                    break
+                if not line:
+                    continue
+                low = line.lower()
+                if low in ("/quit", "/exit", "quit", "exit", "/q", "q"):
+                    break
+                if low in ("/help", "/?", "?"):
+                    print_repl_help()
+                    continue
+                if low == "/clear":
+                    history.clear()
+                    print(f"{C_GREEN}Conversation history cleared.{C_RESET}")
+                    continue
+                if low == "/sources":
+                    if focused is not None:
+                        print_focused_summary(focused)
+                    else:
+                        print_sources(last_hits, show_scores=True)
+                    continue
+                if low.startswith("/search "):
+                    sq = line[8:].strip()
+                    pool = focused.chunks if focused is not None else None
+                    shits = index.retrieve(
+                        sq,
+                        top_k=max(1, args.top_k),
+                        max_chars=max(500, args.max_chars),
+                        chunks_override=pool,
+                    )
+                    print_search_results(shits, sq)
+                    continue
+                if low == "/file" or low.startswith("/file "):
+                    arg = line[5:].strip()
+                    if not arg:
+                        if focused is not None:
+                            print_focused_summary(focused)
+                        ordered = sorted(index.files, key=lambda f: (-f.mtime, f.rel_path))
+                        print(f"\n{C_BOLD}Available Files (use '/file <number>' or '/file <name>'):{C_RESET}")
+                        for i, f in enumerate(ordered[:25], 1):
+                            print(f"  [{i}] [{f.category}] {f.rel_path} ({f.chunk_count} chunks)")
+                        if not ordered:
+                            print("  (no files indexed)")
+                        continue
+                    if arg.lower() in ("off", "clear", "none", "reset"):
+                        focused = None
+                        explicit_focus = False
+                        scoped_chunks = None
+                        history.clear()
+                        print(f"{C_GREEN}Exited full-file focus mode (back to BM25 retrieval).{C_RESET}")
+                        continue
+                    rfp = resolve_file_arg(arg, index)
+                    if not rfp:
+                        print(f"{C_RED}File not found:{C_RESET} {arg}")
+                        continue
+                    try:
+                        focused = load_focused_file(rfp, index)
+                        explicit_focus = True
+                        scoped_chunks = None
+                        history.clear()
+                        print_focused_summary(focused)
+                    except (OSError, ValueError) as exc:
+                        print(f"{C_RED}Error:{C_RESET} {exc}")
+                    continue
+                if low == "/sum" or low.startswith("/sum "):
+                    arg = line[4:].strip()
+                    if arg:
+                        rfp = resolve_file_arg(arg, index)
+                        if not rfp:
+                            print(f"{C_RED}File not found:{C_RESET} {arg}")
+                            continue
+                        try:
+                            focused = load_focused_file(rfp, index)
+                            explicit_focus = True
+                            scoped_chunks = None
+                            history.clear()
+                        except (OSError, ValueError) as exc:
+                            print(f"{C_RED}Error:{C_RESET} {exc}")
+                            continue
+                    elif focused is None:
+                        ordered = sorted(index.files, key=lambda f: (-f.mtime, f.rel_path))
+                        preferred = [f for f in ordered if f.category in ("transcript", "note", "concept")]
+                        pick_f = (preferred or ordered)[0] if ordered else None
+                        if not pick_f:
+                            print(f"{C_YELLOW}No file available to summarize.{C_RESET}")
+                            continue
+                        focused = load_focused_file(pick_f.file_path, index)
+                        explicit_focus = True
+                        scoped_chunks = None
+                        history.clear()
+                        print(f"{C_DIM}Auto-selected newest file: {focused.rel_path}{C_RESET}")
+
+                    sum_q = (
+                        "Summarize the main points of this document with these sections:\n"
+                        "1. Key Themes & Big Picture\n"
+                        "2. Core Concepts, Figures & Terms\n"
+                        "3. Key Examples, Categories & Critiques\n"
+                        "4. 3 Likely Exam Questions"
+                    )
+                    answer_turn(sum_q, use_web=False, force_summary=True)
+                    continue
+                if low.startswith("/web"):
+                    wq = line[4:].strip()
+                    if not wq:
+                        print("Usage: /web <query>")
+                        continue
+                    answer_turn(wq, use_web=True)
+                    continue
+                if low.startswith("/course"):
+                    new_c = line[7:].strip()
+                    target_c = None if (not new_c or new_c.lower() == "all") else new_c
+                    new_idx = VaultIndex(
+                        vault_dir=vault_dir,
+                        concepts_dir=concepts_dir,
+                        course=target_c,
+                        include_concepts=args.include_concepts,
+                    )
+                    try:
+                        new_idx.build()
+                    except ValueError as exc:
+                        print(f"{C_RED}Error:{C_RESET} {exc}")
+                        continue
+                    index = new_idx
+                    focused = None
+                    explicit_focus = False
+                    scoped_chunks = None
+                    history.clear()
+                    last_hits = []
+                    new_lbl = index.resolved_course or "All Courses + Concepts"
+                    print(f"{C_GREEN}Switched scope:{C_RESET} {new_lbl} ({len(index.files)} files, {len(index.chunks)} chunks)")
+                    continue
+                if low.startswith("/quiz"):
+                    topic = line[5:].strip()
+                    run_quiz_session(
+                        index=index,
+                        session=session,
+                        model=model,
+                        num_questions=max(1, args.questions),
+                        topic=topic,
+                        search_only=False,
+                        focused_file=focused,
+                    )
+                    continue
+
+                answer_turn(line, use_web=args.web)
+    except RuntimeError as exc:
+        print(f"{C_RED}Error:{C_RESET} {exc}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

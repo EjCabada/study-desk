@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# study-desk standalone installer (macOS).
+#
+#   ./install.sh             install missing deps + MLX venv + Whisper + ui.json
+#   ./install.sh --dry-run   describe what would happen without changing anything
+#
+# Idempotent: each step checks for what it needs before acting.
+
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DRY_RUN=0
+
+WHISPER_DIR="$HOME/.local/share/whisper"
+WHISPER_MODEL="$WHISPER_DIR/ggml-large-v3-turbo.bin"
+WHISPER_URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin"
+WHISPER_MIN_BYTES=104857600
+MLX_VENV="$HOME/.local/share/study-tui-venv"
+UI_PREFS="$HOME/.local/state/study-desk/ui.json"
+ARCH="$(uname -m 2>/dev/null || echo unknown)"
+
+log()  { printf '%s\n' "$*"; }
+step() { printf '\n==> %s\n' "$*"; }
+ok()   { printf '    [done] %s\n' "$*"; }
+note() { printf '    [note] %s\n' "$*"; }
+warn() { printf '    [warn] %s\n' "$*" >&2; }
+
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run|--check) DRY_RUN=1 ;;
+    -h|--help) echo "Usage: ./install.sh [--dry-run]"; exit 0 ;;
+    *) echo "Unknown option: $arg" >&2; exit 1 ;;
+  esac
+done
+
+if [[ "$OSTYPE" != "darwin"* ]]; then
+  echo "study-desk install.sh targets macOS." >&2
+  exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# 1. Homebrew CLI dependencies (unprivileged; Homebrew itself must exist)
+# ---------------------------------------------------------------------------
+step "Checking Homebrew CLI dependencies (ffmpeg, whisper-cpp, uv)"
+if ! command -v brew >/dev/null 2>&1; then
+  note "Homebrew not found — skipping ffmpeg/whisper-cpp/uv install."
+  note "Install Homebrew (https://brew.sh), then re-run this script."
+else
+  eval "$(brew shellenv)" 2>/dev/null || true
+  for formula in ffmpeg whisper-cpp uv; do
+    if command -v "$formula" >/dev/null 2>&1; then
+      ok "$formula already installed"
+    elif (( DRY_RUN )); then
+      note "[dry-run] would run: brew install $formula"
+    else
+      log "    Installing $formula via Homebrew..."
+      brew install "$formula" || warn "$formula install failed (may be optional)"
+    fi
+  done
+  # whisper-cpp formula exposes `whisper-cli`; also accept the legacy name.
+  if command -v whisper-cli >/dev/null 2>&1 || command -v whisper-cpp >/dev/null 2>&1; then
+    ok "whisper-cli available"
+  elif (( ! DRY_RUN )); then
+    warn "whisper-cli not found — lecturedl transcription needs whisper-cpp."
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# 2. PEP-668-safe mlx-lm venv on Apple Silicon
+# ---------------------------------------------------------------------------
+step "Setting up isolated MLX runtime venv (Apple Silicon)"
+if [[ "$ARCH" != "arm64" ]]; then
+  note "Not Apple Silicon (arch=$ARCH) — skipping mlx-lm venv; Ollama fallback still works."
+elif [[ -x "$MLX_VENV/bin/mlx_lm.server" ]]; then
+  ok "MLX venv already present: $MLX_VENV/bin/mlx_lm.server"
+elif (( DRY_RUN )); then
+  note "[dry-run] would create $MLX_VENV and install mlx-lm (uv venv + uv pip install mlx-lm)"
+else
+  mkdir -p "$(dirname "$MLX_VENV")"
+  if command -v uv >/dev/null 2>&1; then
+    uv venv "$MLX_VENV" || warn "uv venv creation failed; vault-ai will fall back to Ollama."
+    if [[ -d "$MLX_VENV" ]]; then
+      uv pip install --python "$MLX_VENV/bin/python" --upgrade mlx-lm || \
+        warn "mlx-lm install via uv failed; vault-ai will fall back to Ollama."
+    fi
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -m venv "$MLX_VENV" || warn "python3 venv creation failed; vault-ai will fall back to Ollama."
+    if [[ -x "$MLX_VENV/bin/pip" ]]; then
+      "$MLX_VENV/bin/pip" install -q --upgrade mlx-lm || \
+        warn "mlx-lm install via pip failed; vault-ai will fall back to Ollama."
+    fi
+  else
+    warn "No uv/python3 available to build the MLX venv."
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# 3. Whisper model
+# ---------------------------------------------------------------------------
+step "Checking Whisper model"
+model_bytes=0
+if [[ -f "$WHISPER_MODEL" ]]; then
+  model_bytes="$(stat -f%z "$WHISPER_MODEL" 2>/dev/null || wc -c < "$WHISPER_MODEL" 2>/dev/null || echo 0)"
+  model_bytes="${model_bytes#"${model_bytes%%[![:space:]]*}"}"
+  model_bytes="${model_bytes%"${model_bytes##*[![:space:]]}"}"
+  [[ "$model_bytes" =~ ^[0-9]+$ ]] || model_bytes=0
+fi
+if (( model_bytes > WHISPER_MIN_BYTES )); then
+  ok "Whisper model verified: $WHISPER_MODEL ($model_bytes bytes)"
+elif (( DRY_RUN )); then
+  note "[dry-run] would download $WHISPER_MODEL from $WHISPER_URL"
+else
+  mkdir -p "$WHISPER_DIR"
+  rm -f "${WHISPER_MODEL}.tmp"
+  if curl -fL --progress-bar -o "${WHISPER_MODEL}.tmp" "$WHISPER_URL"; then
+    dl_bytes="$(stat -f%z "${WHISPER_MODEL}.tmp" 2>/dev/null || wc -c < "${WHISPER_MODEL}.tmp" 2>/dev/null || echo 0)"
+    dl_bytes="${dl_bytes#"${dl_bytes%%[![:space:]]*}"}"
+    dl_bytes="${dl_bytes%"${dl_bytes##*[![:space:]]}"}"
+    [[ "$dl_bytes" =~ ^[0-9]+$ ]] || dl_bytes=0
+    if (( dl_bytes > WHISPER_MIN_BYTES )); then
+      mv -f "${WHISPER_MODEL}.tmp" "$WHISPER_MODEL"
+      ok "Whisper model installed: $WHISPER_MODEL ($dl_bytes bytes)"
+    else
+      rm -f "${WHISPER_MODEL}.tmp"
+      warn "Downloaded Whisper model too small ($dl_bytes bytes); removed."
+    fi
+  else
+    rm -f "${WHISPER_MODEL}.tmp"
+    warn "Failed to download Whisper model (check your connection)."
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# 4. Initialize ~/.local/state/study-desk/ui.json with auto-detected paths
+# ---------------------------------------------------------------------------
+step "Initializing $UI_PREFS"
+STUDY_UI="$REPO_DIR/share/study-tui/study_ui.py"
+if [[ ! -f "$STUDY_UI" ]]; then
+  warn "study_ui.py not found at $STUDY_UI; skipping ui.json init."
+elif (( DRY_RUN )); then
+  note "[dry-run] would write $UI_PREFS (auto-detected vault_dir/todos_db/model/os hooks)"
+  if [[ -f "$UI_PREFS" ]]; then
+    ok "ui.json already exists: $UI_PREFS"
+  fi
+else
+  python3 - "$STUDY_UI" <<'PY'
+import importlib.machinery, importlib.util, sys, os
+
+ui_path = sys.argv[1]
+loader = importlib.machinery.SourceFileLoader("study_ui", ui_path)
+spec = importlib.util.spec_from_loader("study_ui", loader)
+ui = importlib.util.module_from_spec(spec)
+sys.modules["study_ui"] = ui
+loader.exec_module(ui)
+
+# load_ui_prefs() also performs the one-time legacy migration from
+# ~/.local/state/course-hub/ui.json and ~/.config/course-hub/ui.json.
+prefs = ui.load_ui_prefs()
+
+# Auto-detect machine-agnostic paths without disturbing an existing choice.
+if not prefs.get("vault_dir") or prefs["vault_dir"] == ui.DEFAULT_VAULT_DIR:
+    prefs["vault_dir"] = ui.detect_vault_dir()
+if not prefs.get("todos_db") or prefs["todos_db"] == ui.DEFAULT_TODOS_DB:
+    prefs["todos_db"] = ui.detect_todos_db()
+if not prefs.get("ai_model"):
+    models = ui.detect_ai_models()
+    if models:
+        prefs["ai_model"] = models[0]["value"]
+
+# OS hooks: leave 'auto' when the tool is present, force 'off' when absent so
+# the TUIs degrade gracefully (inline/editor/Obsidian fallbacks) with no noise.
+hooks = ui.detect_os_hooks()
+for key in ui.OS_HOOK_KEYS:
+    prefs.setdefault(key, "auto")
+    if not hooks.get(key, False):
+        prefs[key] = "off"
+
+ui.save_ui_prefs(prefs)
+ui.sync_config_env(prefs)
+print(f"    ui.json initialized: {ui.DEFAULT_UI_PREFS_PATH}")
+print("    config.env synced: ~/.config/canvas-sync/config.env")
+PY
+fi
+
+# ---------------------------------------------------------------------------
+# 5. Make the CLI tools available on PATH (symlink into ~/.local/bin)
+# ---------------------------------------------------------------------------
+step "Linking study-desk CLI tools into ~/.local/bin"
+mkdir -p "$HOME/.local/bin"
+for tool in course vault-ai vault-ask canvas-sync lecturedl; do
+  src="$REPO_DIR/bin/$tool"
+  dst="$HOME/.local/bin/$tool"
+  [[ -e "$src" ]] || { warn "missing $src"; continue; }
+  if [[ -L "$dst" && "$(readlink "$dst")" = "$src" ]]; then
+    ok "$tool already linked"
+  elif [[ -e "$dst" || -L "$dst" ]]; then
+    note "$tool already exists at $dst (left untouched)"
+  elif (( DRY_RUN )); then
+    note "[dry-run] would symlink $dst -> $src"
+  else
+    ln -s "$src" "$dst"
+    ok "linked $tool -> $src"
+  fi
+done
+
+step "Done."
+if [[ "$ARCH" = "arm64" ]]; then
+  note "MLX model auto-downloads on first ask: mlx-community/Qwen3.5-4B-4bit"
+  note "Optional Ollama fallback:  ollama pull qwen2.5:7b"
+fi
+if [[ -f "$UI_PREFS" ]]; then
+  note "Preferences: $UI_PREFS"
+fi

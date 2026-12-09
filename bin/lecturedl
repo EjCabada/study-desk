@@ -1,0 +1,1352 @@
+#!/usr/bin/env bash
+# @subsystem: courses
+# @triggers: cli (lecturedl, ldl, transcribe), course TUI (d), omarchy-menu.sh
+# @reads: ~/vault/Classes/*, ~/.local/share/whisper/ggml-large-v3-turbo.bin (or ggml-small.en.bin), ~/.config/canvas-sync/config.env, local media files / HLS .m3u8 URLs
+# @writes: ~/vault/Classes/<Course>/{Files,Notes}/*, ~/Downloads/*, custom --dir / --transcript-dir, ${TMPDIR:-/tmp}/lecturedl.*
+# @calls: ffmpeg, ffprobe, whisper-cli (or whisper-cpp), fzf, curl, python3, vault-ask (optional auto-summary)
+set -uo pipefail
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
+
+VAULT_CLASSES_DIR="${LECTUREDL_CLASSES_DIR:-$HOME/vault/Classes}"
+WHISPER_DIR="$HOME/.local/share/whisper"
+WHISPER_DEFAULT_MODEL="$WHISPER_DIR/ggml-large-v3-turbo.bin"
+WHISPER_FALLBACK_MODEL="$WHISPER_DIR/ggml-small.en.bin"
+WHISPER_MODEL_MIN_BYTES=104857600
+CANVAS_SYNC_CFG="$HOME/.config/canvas-sync/config.env"
+
+_read_cfg_whisper_model() {
+  local cfg="$CANVAS_SYNC_CFG"
+  [[ -f "$cfg" ]] || return 0
+  local line val=""
+  while IFS= read -r line; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ "$line" == export\ * ]] && line="${line#export }"
+    if [[ "$line" == WHISPER_MODEL=* ]]; then
+      val="${line#WHISPER_MODEL=}"
+      val="${val#"${val%%[![:space:]]*}"}"
+      val="${val%"${val##*[![:space:]]}"}"
+      if [[ ${#val} -ge 2 && ( ( "${val:0:1}" == '"' && "${val: -1}" == '"' ) || ( "${val:0:1}" == "'" && "${val: -1}" == "'" ) ) ]]; then
+        val="${val:1:${#val}-2}"
+      fi
+      if [[ "$val" == "~" || "$val" == "~/"* ]]; then
+        val="${val/#\~/$HOME}"
+      elif [[ -n "$val" && "$val" != */* ]]; then
+        val="$WHISPER_DIR/$val"
+      fi
+    fi
+  done < "$cfg"
+  printf '%s' "$val"
+}
+
+WHISPER_EXPLICIT=0
+if [[ -n "${LECTUREDL_WHISPER_MODEL:-}" ]]; then
+  WHISPER_MODEL="$LECTUREDL_WHISPER_MODEL"
+  WHISPER_EXPLICIT=1
+elif [[ -n "${WHISPER_MODEL:-}" ]]; then
+  if [[ "$WHISPER_MODEL" == "~" || "$WHISPER_MODEL" == "~/"* ]]; then
+    WHISPER_MODEL="${WHISPER_MODEL/#\~/$HOME}"
+  elif [[ "$WHISPER_MODEL" != */* ]]; then
+    WHISPER_MODEL="$WHISPER_DIR/$WHISPER_MODEL"
+  fi
+  WHISPER_EXPLICIT=1
+else
+  _cfg_wm="$(_read_cfg_whisper_model)"
+  if [[ -n "$_cfg_wm" ]]; then
+    WHISPER_MODEL="$_cfg_wm"
+    WHISPER_EXPLICIT=1
+  else
+    WHISPER_MODEL="$WHISPER_DEFAULT_MODEL"
+  fi
+fi
+
+WHISPER_MODEL_BASENAME="$(basename "$WHISPER_MODEL")"
+WHISPER_MODEL_URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$WHISPER_MODEL_BASENAME"
+WHISPER_MODEL_CURL_HINT="mkdir -p ~/.local/share/whisper && curl -fL --progress-bar -o ~/.local/share/whisper/$WHISPER_MODEL_BASENAME $WHISPER_MODEL_URL"
+WHISPER_PROMPT=""
+
+TMP_DIR=""
+WHISPER_BIN=""
+
+# Colors (only when stdout/stderr is a TTY)
+if [[ -t 1 ]]; then
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_DIM=$'\033[2m'
+  C_BLUE=$'\033[1;34m'
+  C_CYAN=$'\033[1;36m'
+  C_GREEN=$'\033[1;32m'
+  C_YELLOW=$'\033[1;33m'
+  C_RED=$'\033[1;31m'
+else
+  C_RESET="" C_BOLD="" C_DIM="" C_BLUE="" C_CYAN="" C_GREEN="" C_YELLOW="" C_RED=""
+fi
+
+cleanup() {
+  if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
+    rm -rf "$TMP_DIR"
+  fi
+}
+trap cleanup EXIT INT TERM
+
+ensure_tmp_dir() {
+  if [[ -z "$TMP_DIR" || ! -d "$TMP_DIR" ]]; then
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lecturedl.XXXXXX")" || {
+      echo "${C_RED}Error:${C_RESET} Failed to create temporary working directory." >&2
+      exit 1
+    }
+  fi
+}
+
+is_tty() {
+  [[ -t 0 ]]
+}
+
+to_lower() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+trim_ws() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+strip_matching_quotes() {
+  local s="$1"
+  if [[ ${#s} -ge 2 ]]; then
+    if [[ "${s:0:1}" == "'" && "${s: -1}" == "'" ]]; then
+      s="${s:1:${#s}-2}"
+    elif [[ "${s:0:1}" == '"' && "${s: -1}" == '"' ]]; then
+      s="${s:1:${#s}-2}"
+    fi
+  fi
+  printf '%s' "$s"
+}
+
+sanitize_url() {
+  local s
+  s="$(trim_ws "$1")"
+  s="$(strip_matching_quotes "$s")"
+  s="$(trim_ws "$s")"
+  # Strip accidental macOS zsh paste backslashes
+  s="${s//\\\?/?}"
+  s="${s//\\=/=}"
+  s="${s//\\&/&}"
+  s="${s//\\%/%}"
+  s="${s//\\#/#}"
+  s="${s//\\;/;}"
+  s="${s//\\~/~}"
+  s="${s//\\:/:}"
+  s="${s//\\\///}"
+  printf '%s' "$s"
+}
+
+sanitize_path() {
+  local s
+  s="$(trim_ws "$1")"
+  s="$(strip_matching_quotes "$s")"
+  s="$(trim_ws "$s")"
+  if [[ "$s" == "~" || "$s" == "~/"* ]]; then
+    s="${s/#\~/$HOME}"
+  fi
+  if [[ ! -e "$s" ]]; then
+    local unescaped="$s"
+    unescaped="${unescaped//\\ / }"
+    unescaped="${unescaped//\\(/(}"
+    unescaped="${unescaped//\\)/)}"
+    unescaped="${unescaped//\\[/[}"
+    unescaped="${unescaped//\\]/]}"
+    unescaped="${unescaped//\\\'/\'}"
+    unescaped="${unescaped//\\&/&}"
+    unescaped="${unescaped//\\;/;}"
+    unescaped="${unescaped//\\\$/$}"
+    unescaped="${unescaped//\\,/,}"
+    if [[ -e "$unescaped" ]]; then
+      s="$unescaped"
+    else
+      s="$unescaped"
+    fi
+  fi
+  printf '%s' "$s"
+}
+
+sanitize_basename() {
+  local s
+  s="$(trim_ws "$1")"
+  s="$(strip_matching_quotes "$s")"
+  s="$(trim_ws "$s")"
+  # Strip accidental media/subtitle extension (case-insensitive)
+  local lower_s
+  lower_s="$(to_lower "$s")"
+  local ext
+  for ext in .mp4 .m4a .mkv .mov .mp3 .wav .webm .m4v .aac .flac .ogg .srt .txt; do
+    if [[ "$lower_s" == *"$ext" && ${#s} -gt ${#ext} ]]; then
+      s="${s:0:${#s}-${#ext}}"
+      break
+    fi
+  done
+  s="${s//\//-}"
+  s="${s//:/-}"
+  s="$(trim_ws "$s")"
+  printf '%s' "$s"
+}
+
+file_size_bytes() {
+  local f="$1"
+  if [[ ! -f "$f" ]]; then
+    printf '0'
+    return
+  fi
+  local bytes
+  bytes="$(stat -f%z "$f" 2>/dev/null || wc -c < "$f" 2>/dev/null || echo 0)"
+  bytes="$(trim_ws "$bytes")"
+  if [[ "$bytes" =~ ^[0-9]+$ ]]; then
+    printf '%s' "$bytes"
+  else
+    printf '0'
+  fi
+}
+
+is_valid_whisper_model() {
+  local f="$1"
+  [[ -s "$f" ]] || return 1
+  local sz
+  sz="$(file_size_bytes "$f")"
+  (( sz > WHISPER_MODEL_MIN_BYTES ))
+}
+
+human_size() {
+  local f="$1"
+  if [[ ! -e "$f" ]]; then
+    printf '0 B'
+    return
+  fi
+  local bytes
+  bytes="$(stat -f%z "$f" 2>/dev/null || wc -c < "$f" 2>/dev/null || echo 0)"
+  bytes="$(trim_ws "$bytes")"
+  awk -v b="$bytes" 'BEGIN {
+    if (b < 1024) printf "%d B", b;
+    else if (b < 1048576) printf "%.1f KB", b/1024;
+    else if (b < 1073741824) printf "%.1f MB", b/1048576;
+    else printf "%.2f GB", b/1073741824;
+  }'
+}
+
+print_help() {
+  cat <<EOF
+${C_BOLD}lecturedl${C_RESET} — Lecture HLS Downloader, HEVC Compressor & Local Whisper Transcriber
+
+${C_BOLD}USAGE:${C_RESET}
+  lecturedl                                 Interactive wizard (mode, source, destination, name)
+  lecturedl dl [url] [name] [options]       Download .m3u8 stream, compress, transcribe & embed CC
+  lecturedl transcribe <file> [options]     Transcribe/caption an existing local video or audio file
+  lecturedl tr <file> [options]             Alias for 'transcribe'
+
+${C_BOLD}OPTIONS:${C_RESET}
+  --course <CourseName>       Route outputs to ~/vault/Classes/<CourseName>/Files/
+                              (validated against directories in ~/vault/Classes/)
+  --dir <path>                Custom output directory for all generated files
+  --transcript-dir <path>     Separate output directory for .txt and .srt transcripts
+                              (e.g., ~/vault/Classes/<Course>/Notes/)
+  --preset <name>             Compression profile (default: lecture):
+                                lecture     <=1080p, <=24fps, Apple Silicon HEVC (q=55), AAC 96k (.mp4)
+                                compact     <=720p, <=15fps, Apple Silicon HEVC (q=48), AAC 64k mono (.mp4)
+                                audio-only  Audio-only AAC 64k mono (.m4a) + .srt + .txt
+  --reencode                  Re-encode video when running 'transcribe' (default skips re-encode)
+  --no-transcribe             Skip Whisper transcription (and subtitle embedding)
+  --no-embed                  Save .srt/.txt but skip embedding mov_text CC track into .mp4
+  --summarize                 Auto-generate cached Notes/<name>-summary.md via vault-ask
+  --no-summarize              Skip automatic post-transcription summarization
+  -h, --help                  Show this help message and exit
+
+${C_BOLD}DEFAULT PATHS:${C_RESET}
+  Course Hub Root : $VAULT_CLASSES_DIR/<Course>/{Files,Notes}/
+  Whisper Model   : $WHISPER_MODEL
+  Fetch Model     : $WHISPER_MODEL_CURL_HINT
+
+${C_BOLD}EXAMPLES:${C_RESET}
+  # 1. Interactive wizard
+  lecturedl
+
+  # 2. Download a Canvas .m3u8 lecture into a Course Hub class
+  lecturedl dl 'https://example.edu/hls/master.m3u8?token=abc' "Lecture-04-Trees" --course CSE310
+
+  # 3. Save video to Files/ and transcript (.txt/.srt) directly to Notes/
+  lecturedl dl 'https://example.edu/hls/master.m3u8' "Week-05" --course REL321 \\
+    --transcript-dir ~/vault/Classes/REL321/Notes
+
+  # 4. Transcribe & caption an existing local recording without re-encoding
+  lecturedl transcribe ~/Downloads/zoom_recording.mp4 --course CSE310
+
+  # 5. Extract compact audio-only + transcript from a local video
+  lecturedl tr ~/Desktop/review.mov --preset audio-only --dir ~/Downloads
+EOF
+}
+
+list_courses() {
+  if [[ ! -d "$VAULT_CLASSES_DIR" ]]; then
+    return 0
+  fi
+  local d base
+  for d in "$VAULT_CLASSES_DIR"/*; do
+    [[ -d "$d" ]] || continue
+    base="$(basename "$d")"
+    [[ "$base" == .* ]] && continue
+    printf '%s\n' "$base"
+  done | sort
+}
+
+resolve_course() {
+  local requested="$1"
+  local req_clean
+  req_clean="$(trim_ws "$requested")"
+  local req_lower
+  req_lower="$(to_lower "$req_clean")"
+
+  local available=()
+  local c
+  while IFS= read -r c; do
+    [[ -n "$c" ]] || continue
+    available+=("$c")
+    if [[ "$(to_lower "$c")" == "$req_lower" ]]; then
+      printf '%s' "$c"
+      return 0
+    fi
+  done < <(list_courses)
+
+  echo "${C_YELLOW}Warning:${C_RESET} Course '$req_clean' was not found in $VAULT_CLASSES_DIR." >&2
+  if (( ${#available[@]} > 0 )); then
+    echo "Available courses: ${available[*]}" >&2
+  else
+    echo "No existing course folders found in $VAULT_CLASSES_DIR." >&2
+  fi
+
+  if ! is_tty; then
+    echo "${C_RED}Error:${C_RESET} Invalid --course '$req_clean' in non-interactive mode." >&2
+    return 1
+  fi
+
+  echo "" >&2
+  local prompt_choice=""
+  if (( ${#available[@]} > 0 )); then
+    echo "  [1] Create new course folder '$req_clean' in $VAULT_CLASSES_DIR" >&2
+    echo "  [2] Pick from existing courses" >&2
+    echo "  [q] Quit" >&2
+    printf "Choose [1/2/q]: " >&2
+    IFS= read -r prompt_choice
+  else
+    printf "Create '$VAULT_CLASSES_DIR/%s/Files'? [Y/n]: " "$req_clean" >&2
+    IFS= read -r prompt_choice
+    case "$(to_lower "$prompt_choice")" in
+      ""|y|yes) prompt_choice="1" ;;
+      *) prompt_choice="q" ;;
+    esac
+  fi
+
+  case "$prompt_choice" in
+    1)
+      mkdir -p "$VAULT_CLASSES_DIR/$req_clean/Files" "$VAULT_CLASSES_DIR/$req_clean/Notes" || return 1
+      printf '%s' "$req_clean"
+      return 0
+      ;;
+    2)
+      local picked=""
+      if command -v fzf >/dev/null 2>&1; then
+        picked="$(printf '%s\n' "${available[@]}" | fzf --height=40% --reverse --prompt="Course> ")"
+      else
+        local i=1
+        for c in "${available[@]}"; do
+          printf "  [%d] %s\n" "$i" "$c" >&2
+          i=$((i + 1))
+        done
+        printf "Number: " >&2
+        local idx
+        IFS= read -r idx
+        if [[ "$idx" =~ ^[0-9]+$ ]] && (( idx >= 1 && idx <= ${#available[@]} )); then
+          picked="${available[$((idx - 1))]}"
+        fi
+      fi
+      [[ -n "$picked" ]] || return 1
+      printf '%s' "$picked"
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+pick_destination() {
+  local courses=()
+  local c
+  while IFS= read -r c; do
+    [[ -n "$c" ]] && courses+=("$c")
+  done < <(list_courses)
+
+  local items=()
+  for c in "${courses[@]}"; do
+    items+=("Course: $c  ($VAULT_CLASSES_DIR/$c/Files)")
+  done
+  items+=("Downloads  ($HOME/Downloads)")
+  items+=("Desktop  ($HOME/Desktop)")
+  items+=("Current directory  ($PWD)")
+  items+=("Custom path...")
+
+  local choice=""
+  if command -v fzf >/dev/null 2>&1; then
+    choice="$(printf '%s\n' "${items[@]}" | fzf --height=45% --reverse --prompt="Destination> " --header="Choose where to save output files")"
+  else
+    echo "" >&2
+    echo "${C_BOLD}Select Destination:${C_RESET}" >&2
+    local i=1 item
+    for item in "${items[@]}"; do
+      printf "  [%d] %s\n" "$i" "$item" >&2
+      i=$((i + 1))
+    done
+    printf "Choose [1-%d] (default 1): " "${#items[@]}" >&2
+    local idx
+    IFS= read -r idx
+    [[ -z "$idx" ]] && idx=1
+    if [[ "$idx" =~ ^[0-9]+$ ]] && (( idx >= 1 && idx <= ${#items[@]} )); then
+      choice="${items[$((idx - 1))]}"
+    fi
+  fi
+
+  [[ -n "$choice" ]] || return 1
+
+  case "$choice" in
+    "Course: "*)
+      local cname="${choice#Course: }"
+      cname="${cname%%  (*}"
+      SELECTED_COURSE="$cname"
+      OUT_DIR="$VAULT_CLASSES_DIR/$cname/Files"
+      ;;
+    "Downloads  "*)
+      OUT_DIR="$HOME/Downloads"
+      ;;
+    "Desktop  "*)
+      OUT_DIR="$HOME/Desktop"
+      ;;
+    "Current directory  "*)
+      OUT_DIR="$PWD"
+      ;;
+    "Custom path...")
+      printf "Enter output directory path: " >&2
+      local custom
+      IFS= read -r custom
+      custom="$(sanitize_path "$custom")"
+      [[ -n "$custom" ]] || return 1
+      OUT_DIR="$custom"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  return 0
+}
+
+prompt_course_transcript_dir() {
+  local cname="$1"
+  [[ -n "$cname" ]] || return 0
+  echo "" >&2
+  echo "${C_BOLD}Where should transcripts (.txt / .srt) be saved?${C_RESET}" >&2
+  echo "  [1] Files/ alongside video ($VAULT_CLASSES_DIR/$cname/Files)" >&2
+  echo "  [2] Notes/ in Course Hub   ($VAULT_CLASSES_DIR/$cname/Notes)" >&2
+  printf "Choose [1/2] (default 1): " >&2
+  local ans
+  IFS= read -r ans
+  case "$ans" in
+    2) TRANSCRIPT_DIR="$VAULT_CLASSES_DIR/$cname/Notes" ;;
+    *) TRANSCRIPT_DIR="$VAULT_CLASSES_DIR/$cname/Files" ;;
+  esac
+}
+
+check_dependencies() {
+  if ! command -v ffmpeg >/dev/null 2>&1; then
+    echo "${C_RED}Error:${C_RESET} 'ffmpeg' is not installed or not on PATH." >&2
+    echo "Install with: brew install ffmpeg" >&2
+    exit 1
+  fi
+
+  if (( NO_TRANSCRIBE )); then
+    return 0
+  fi
+
+  if command -v whisper-cli >/dev/null 2>&1; then
+    WHISPER_BIN="whisper-cli"
+  elif command -v whisper-cpp >/dev/null 2>&1; then
+    WHISPER_BIN="whisper-cpp"
+  else
+    echo "${C_YELLOW}Warning:${C_RESET} Neither 'whisper-cli' nor 'whisper-cpp' was found on PATH." >&2
+    echo "Install with: brew install whisper-cpp" >&2
+    if is_tty; then
+      printf "[c] Continue without transcription  [q] Quit: " >&2
+      local ans
+      IFS= read -r ans
+      case "$(to_lower "$ans")" in
+        c)
+          NO_TRANSCRIBE=1
+          return 0
+          ;;
+        *)
+          exit 1
+          ;;
+      esac
+    else
+      exit 1
+    fi
+  fi
+
+  if (( WHISPER_EXPLICIT == 0 )) && ! is_valid_whisper_model "$WHISPER_MODEL"; then
+    if is_valid_whisper_model "$WHISPER_FALLBACK_MODEL"; then
+      echo "${C_DIM}[Whisper] Using existing local fallback model: $WHISPER_FALLBACK_MODEL${C_RESET}" >&2
+      WHISPER_MODEL="$WHISPER_FALLBACK_MODEL"
+      WHISPER_MODEL_BASENAME="$(basename "$WHISPER_MODEL")"
+      WHISPER_MODEL_URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$WHISPER_MODEL_BASENAME"
+      WHISPER_MODEL_CURL_HINT="mkdir -p ~/.local/share/whisper && curl -fL --progress-bar -o ~/.local/share/whisper/$WHISPER_MODEL_BASENAME $WHISPER_MODEL_URL"
+    fi
+  fi
+
+  while ! is_valid_whisper_model "$WHISPER_MODEL"; do
+    echo "" >&2
+    if [[ -e "$WHISPER_MODEL" ]]; then
+      local cur_sz
+      cur_sz="$(human_size "$WHISPER_MODEL")"
+      echo "${C_YELLOW}Whisper model invalid or truncated ($cur_sz, expected > 100 MB):${C_RESET} $WHISPER_MODEL" >&2
+      echo "Remove or re-download it (likely a partial download or HTML error page)." >&2
+    else
+      echo "${C_YELLOW}Whisper model missing:${C_RESET} $WHISPER_MODEL" >&2
+    fi
+    echo "Download it with:" >&2
+    echo "  ${C_CYAN}$WHISPER_MODEL_CURL_HINT${C_RESET}" >&2
+    if ! is_tty; then
+      exit 1
+    fi
+    echo "" >&2
+    printf "[d] Download %s now  [c] Continue without transcription  [r] Re-check  [q] Quit: " "$WHISPER_MODEL_BASENAME" >&2
+    local ans
+    IFS= read -r ans
+    case "$(to_lower "$ans")" in
+      d)
+        if ! command -v curl >/dev/null 2>&1; then
+          echo "${C_RED}Error:${C_RESET} 'curl' not found." >&2
+          continue
+        fi
+        mkdir -p "$(dirname "$WHISPER_MODEL")"
+        rm -f "${WHISPER_MODEL}.tmp"
+        echo "Downloading $WHISPER_MODEL..." >&2
+        if curl -fL --progress-bar -o "${WHISPER_MODEL}.tmp" "$WHISPER_MODEL_URL"; then
+          local dl_bytes
+          dl_bytes="$(file_size_bytes "${WHISPER_MODEL}.tmp")"
+          if (( dl_bytes > WHISPER_MODEL_MIN_BYTES )); then
+            mv -f "${WHISPER_MODEL}.tmp" "$WHISPER_MODEL"
+            echo "${C_GREEN}Model downloaded ($(human_size "$WHISPER_MODEL")).${C_RESET}" >&2
+          else
+            echo "${C_RED}Download invalid:${C_RESET} file too small ($(human_size "${WHISPER_MODEL}.tmp"), expected > 100 MB)." >&2
+            rm -f "${WHISPER_MODEL}.tmp"
+          fi
+        else
+          rm -f "${WHISPER_MODEL}.tmp"
+          echo "${C_RED}Download failed.${C_RESET} Check your network connection and try again." >&2
+        fi
+        ;;
+      c)
+        NO_TRANSCRIBE=1
+        return 0
+        ;;
+      r)
+        continue
+        ;;
+      *)
+        exit 1
+        ;;
+    esac
+  done
+}
+
+diagnose_error() {
+  local err_log="$1"
+  local step="$2"
+  echo "" >&2
+  echo "${C_RED}━━━ $step Failed ━━━${C_RESET}" >&2
+  if [[ ! -s "$err_log" ]]; then
+    echo "No stderr details captured." >&2
+    return
+  fi
+
+  local content
+  content="$(cat "$err_log" 2>/dev/null || true)"
+
+  if printf '%s' "$content" | grep -qiE 'HTTP error 400|400 Bad Request'; then
+    echo "${C_YELLOW}Diagnosis:${C_RESET} HTTP 400 Bad Request — the URL likely contains escaped characters (\\?, \\=, \\&) or truncation." >&2
+    echo "           Tip: Paste the raw URL or wrap it in single quotes." >&2
+  elif printf '%s' "$content" | grep -qiE 'HTTP error 40[13]|Unauthorized|Forbidden'; then
+    echo "${C_YELLOW}Diagnosis:${C_RESET} HTTP 401/403 — the signed JWT/session token in the .m3u8 URL has expired." >&2
+    echo "           Tip: Refresh the lecture page in your browser, copy a fresh .m3u8 URL, and choose [u]." >&2
+  elif printf '%s' "$content" | grep -qiE 'HTTP error 404|404 Not Found'; then
+    echo "${C_YELLOW}Diagnosis:${C_RESET} HTTP 404 — stream URL not found or no longer available." >&2
+  elif printf '%s' "$content" | grep -qi 'No such file or directory'; then
+    echo "${C_YELLOW}Diagnosis:${C_RESET} Input or output file path does not exist or is unreachable." >&2
+  elif printf '%s' "$content" | grep -qiE 'Invalid data found|moov atom not found'; then
+    echo "${C_YELLOW}Diagnosis:${C_RESET} Input is not valid media (e.g., Canvas returned an HTML login page instead of a playlist, or file is corrupt)." >&2
+  elif printf '%s' "$content" | grep -qiE 'hevc_videotoolbox|Cannot create compression session'; then
+    echo "${C_YELLOW}Diagnosis:${C_RESET} Apple Silicon hardware HEVC encoder (hevc_videotoolbox) failed to initialize." >&2
+    echo "           Tip: Check if another heavy encode is running or retry." >&2
+  elif printf '%s' "$content" | grep -qiE 'failed to load model|unknown model|invalid model data|bad magic'; then
+    echo "${C_YELLOW}Diagnosis:${C_RESET} Whisper could not load model (missing or corrupt): $WHISPER_MODEL" >&2
+    echo "           Tip: Remove the bad file (rm -f '$WHISPER_MODEL') and re-run to download a fresh copy." >&2
+  else
+    echo "${C_DIM}Last error lines:${C_RESET}" >&2
+    tail -n 6 "$err_log" >&2
+  fi
+}
+
+prompt_recovery() {
+  local step="$1"
+  local allow_new_src="$2"
+  if ! is_tty; then
+    return 1
+  fi
+  echo "" >&2
+  while true; do
+    if [[ "$allow_new_src" == "1" ]]; then
+      printf "${C_BOLD}[r] Retry  [u] Enter new URL/path  [s] Skip step  [q] Quit:${C_RESET} " >&2
+    else
+      printf "${C_BOLD}[r] Retry  [s] Skip step  [q] Quit:${C_RESET} " >&2
+    fi
+    local ans
+    IFS= read -r ans
+    case "$(to_lower "$ans")" in
+      r) return 0 ;;
+      u)
+        if [[ "$allow_new_src" == "1" ]]; then
+          printf "Enter new URL or file path: " >&2
+          local new_src
+          IFS= read -r new_src
+          if [[ "$MODE" == "dl" ]]; then
+            SOURCE_INPUT="$(sanitize_url "$new_src")"
+          else
+            SOURCE_INPUT="$(sanitize_path "$new_src")"
+          fi
+          [[ -n "$SOURCE_INPUT" ]] && return 0
+        fi
+        ;;
+      s) return 2 ;;
+      q) exit 1 ;;
+    esac
+  done
+}
+
+run_encode_step() {
+  local src="$1"
+  local out_file="$2"
+  local preset="$3"
+  local err_log="$TMP_DIR/encode.err"
+
+  local -a net_opts=()
+  if [[ "$src" == http://* || "$src" == https://* ]]; then
+    net_opts=(-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5)
+  fi
+
+  local -a enc_opts=()
+  case "$preset" in
+    lecture)
+      enc_opts=(
+        -vf "scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=fps='min(24,source_fps)'"
+        -c:v hevc_videotoolbox -q:v 55 -tag:v hvc1 -pix_fmt yuv420p
+        -c:a aac -b:a 96k -movflags +faststart
+      )
+      ;;
+    compact)
+      enc_opts=(
+        -vf "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=fps='min(15,source_fps)'"
+        -c:v hevc_videotoolbox -q:v 48 -tag:v hvc1 -pix_fmt yuv420p
+        -c:a aac -b:a 64k -ac 1 -movflags +faststart
+      )
+      ;;
+    audio-only)
+      enc_opts=(-vn -c:a aac -b:a 64k -ac 1 -movflags +faststart)
+      ;;
+    *)
+      echo "${C_RED}Error:${C_RESET} Unknown preset '$preset'" >&2
+      return 1
+      ;;
+  esac
+
+  : > "$err_log"
+  if (( ${#net_opts[@]} > 0 )); then
+    ffmpeg -y -hide_banner -loglevel warning -stats \
+      "${net_opts[@]}" -i "$src" \
+      "${enc_opts[@]}" \
+      "$out_file" 2> >(tee "$err_log" >&2)
+  else
+    ffmpeg -y -hide_banner -loglevel warning -stats \
+      -i "$src" \
+      "${enc_opts[@]}" \
+      "$out_file" 2> >(tee "$err_log" >&2)
+  fi
+  local rc=$?
+  sleep 0.1
+  return $rc
+}
+
+run_wav_extract() {
+  local src="$1"
+  local wav_out="$2"
+  local err_log="$TMP_DIR/wav.err"
+  : > "$err_log"
+  ffmpeg -y -hide_banner -loglevel warning -stats \
+    -i "$src" -vn -ar 16000 -ac 1 -c:a pcm_s16le "$wav_out" \
+    2> >(tee "$err_log" >&2)
+  local rc=$?
+  sleep 0.1
+  return $rc
+}
+
+build_course_whisper_prompt() {
+  local course="$1"
+  [[ -n "$course" ]] || return 0
+  local cdir="$VAULT_CLASSES_DIR/$course"
+  [[ -d "$cdir" ]] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+
+  python3 -B - "$cdir" "$course" <<'PY' 2>/dev/null || true
+import os, re, sys
+
+cdir = sys.argv[1]
+course = sys.argv[2]
+sources = [os.path.join(cdir, fn) for fn in ("Syllabus.md", "Modules.md") if os.path.isfile(os.path.join(cdir, fn))]
+if not sources:
+    sys.exit(0)
+
+stop = {
+    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+    "January", "February", "March", "April", "May", "June", "July", "August",
+    "September", "October", "November", "December", "Module", "Modules", "Week",
+    "Syllabus", "Course", "Assignment", "Assignments", "Quiz", "Exam", "Final",
+    "Midterm", "Reading", "Readings", "Lecture", "Video", "Canvas", "Page", "Due",
+    "Points", "Total", "Section", "Introduction", "Overview", "Required", "Optional",
+    "The", "And", "For", "With", "From", "This", "That", "Your", "Please",
+}
+
+seen = set()
+terms = [course]
+seen.add(course.lower())
+
+phrase_re = re.compile(r"\b([A-Z][A-Za-z0-9'’\-]{2,}(?:\s+(?:of|and|the|in|on)?\s*[A-Z][A-Za-z0-9'’\-]{2,}){0,2})\b")
+for sp in sources:
+    try:
+        with open(sp, "r", encoding="utf-8", errors="replace") as f:
+            txt = f.read()
+    except OSError:
+        continue
+    for m in phrase_re.finditer(txt):
+        cand = re.sub(r"\s+", " ", m.group(1)).strip(" -–—:;,.")
+        if not cand or cand in stop or len(cand) < 3:
+            continue
+        first = cand.split()[0]
+        if first in stop and len(cand.split()) == 1:
+            continue
+        low = cand.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        terms.append(cand)
+        if len(terms) >= 40:
+            break
+    if len(terms) >= 40:
+        break
+
+out = ", ".join(terms)
+if len(out) > 450:
+    out = out[:450].rsplit(",", 1)[0].strip()
+print(out)
+PY
+}
+
+run_whisper_step() {
+  local wav_in="$1"
+  local out_prefix="$2"
+  local err_log="$TMP_DIR/whisper.err"
+  : > "$err_log"
+  if [[ -z "$WHISPER_PROMPT" && -n "$SELECTED_COURSE" ]]; then
+    WHISPER_PROMPT="$(build_course_whisper_prompt "$SELECTED_COURSE")"
+  fi
+  if [[ -n "$WHISPER_PROMPT" ]]; then
+    echo "${C_DIM}  Using course vocabulary prompt (${#WHISPER_PROMPT} chars)${C_RESET}" >&2
+    "$WHISPER_BIN" -m "$WHISPER_MODEL" -f "$wav_in" \
+      --prompt "$WHISPER_PROMPT" \
+      --output-srt --output-txt --output-file "$out_prefix" \
+      2> >(tee "$err_log" >&2)
+  else
+    "$WHISPER_BIN" -m "$WHISPER_MODEL" -f "$wav_in" \
+      --output-srt --output-txt --output-file "$out_prefix" \
+      2> >(tee "$err_log" >&2)
+  fi
+  local rc=$?
+  sleep 0.1
+  return $rc
+}
+
+run_embed_step() {
+  local mp4_in="$1"
+  local srt_in="$2"
+  local mp4_out="$3"
+  local err_log="$TMP_DIR/embed.err"
+  : > "$err_log"
+  ffmpeg -y -hide_banner -loglevel warning \
+    -i "$mp4_in" -i "$srt_in" \
+    -map 0:v? -map 0:a? -map 1:0 \
+    -c:v copy -c:a copy -c:s mov_text \
+    -metadata:s:s:0 language=eng -movflags +faststart \
+    "$mp4_out" 2> >(tee "$err_log" >&2)
+  local rc=$?
+  sleep 0.1
+  return $rc
+}
+
+write_formatted_txt() {
+  local raw_txt="$1"
+  local dest_txt="$2"
+  local title="$3"
+  local src_label="$4"
+  local course_label="$5"
+  local now_str
+  now_str="$(date '+%Y-%m-%d %H:%M')"
+  {
+    printf '# Transcript: %s\n' "$title"
+    printf '# Source: %s\n' "$src_label"
+    if [[ -n "$course_label" ]]; then
+      printf '# Course: %s\n' "$course_label"
+    fi
+    printf '# Date: %s\n' "$now_str"
+    printf '================================================================================\n\n'
+    if [[ -s "$raw_txt" ]]; then
+      sed 's/^[[:space:]]*//' "$raw_txt"
+    fi
+  } > "$dest_txt"
+}
+
+# ==============================================================================
+# ARGUMENT PARSING
+# ==============================================================================
+MODE=""
+SOURCE_INPUT=""
+NAME_INPUT=""
+COURSE_ARG=""
+DIR_ARG=""
+TRANSCRIPT_DIR_ARG=""
+PRESET="lecture"
+REENCODE=0
+NO_TRANSCRIBE=0
+NO_EMBED=0
+AUTO_SUMMARIZE=""
+
+POSITIONALS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      print_help
+      exit 0
+      ;;
+    --course)
+      [[ $# -ge 2 ]] || { echo "${C_RED}Error:${C_RESET} --course requires a value." >&2; exit 1; }
+      COURSE_ARG="$2"
+      shift 2
+      ;;
+    --course=*)
+      COURSE_ARG="${1#--course=}"
+      shift
+      ;;
+    --dir)
+      [[ $# -ge 2 ]] || { echo "${C_RED}Error:${C_RESET} --dir requires a value." >&2; exit 1; }
+      DIR_ARG="$2"
+      shift 2
+      ;;
+    --dir=*)
+      DIR_ARG="${1#--dir=}"
+      shift
+      ;;
+    --transcript-dir)
+      [[ $# -ge 2 ]] || { echo "${C_RED}Error:${C_RESET} --transcript-dir requires a value." >&2; exit 1; }
+      TRANSCRIPT_DIR_ARG="$2"
+      shift 2
+      ;;
+    --transcript-dir=*)
+      TRANSCRIPT_DIR_ARG="${1#--transcript-dir=}"
+      shift
+      ;;
+    --preset)
+      [[ $# -ge 2 ]] || { echo "${C_RED}Error:${C_RESET} --preset requires a value." >&2; exit 1; }
+      PRESET="$2"
+      shift 2
+      ;;
+    --preset=*)
+      PRESET="${1#--preset=}"
+      shift
+      ;;
+    --reencode)
+      REENCODE=1
+      shift
+      ;;
+    --no-transcribe)
+      NO_TRANSCRIBE=1
+      shift
+      ;;
+    --no-embed)
+      NO_EMBED=1
+      shift
+      ;;
+    --summarize)
+      AUTO_SUMMARIZE=1
+      shift
+      ;;
+    --no-summarize)
+      AUTO_SUMMARIZE=0
+      shift
+      ;;
+    --)
+      shift
+      while [[ $# -gt 0 ]]; do
+        POSITIONALS+=("$1")
+        shift
+      done
+      ;;
+    -*)
+      echo "${C_RED}Error:${C_RESET} Unknown option '$1'. Run 'lecturedl --help' for usage." >&2
+      exit 1
+      ;;
+    *)
+      POSITIONALS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+case "$(to_lower "$PRESET")" in
+  lecture) PRESET="lecture" ;;
+  compact) PRESET="compact" ;;
+  audio-only|audio) PRESET="audio-only" ;;
+  *)
+    echo "${C_RED}Error:${C_RESET} Invalid preset '$PRESET'. Must be lecture, compact, or audio-only." >&2
+    exit 1
+    ;;
+esac
+
+if (( ${#POSITIONALS[@]} > 0 )); then
+  case "$(to_lower "${POSITIONALS[0]}")" in
+    dl|download)
+      MODE="dl"
+      if (( ${#POSITIONALS[@]} > 1 )); then SOURCE_INPUT="${POSITIONALS[1]}"; fi
+      if (( ${#POSITIONALS[@]} > 2 )); then NAME_INPUT="${POSITIONALS[2]}"; fi
+      ;;
+    transcribe|tr)
+      MODE="transcribe"
+      if (( ${#POSITIONALS[@]} > 1 )); then SOURCE_INPUT="${POSITIONALS[1]}"; fi
+      if (( ${#POSITIONALS[@]} > 2 )); then NAME_INPUT="${POSITIONALS[2]}"; fi
+      ;;
+    *)
+      echo "${C_RED}Error:${C_RESET} Unknown subcommand '${POSITIONALS[0]}'. Use 'dl', 'transcribe', or run without args." >&2
+      exit 1
+      ;;
+  esac
+fi
+
+# ==============================================================================
+# DESTINATION PRE-RESOLUTION
+# ==============================================================================
+SELECTED_COURSE=""
+OUT_DIR=""
+TRANSCRIPT_DIR=""
+
+if [[ -n "$COURSE_ARG" ]]; then
+  SELECTED_COURSE="$(resolve_course "$COURSE_ARG")" || exit 1
+  OUT_DIR="$VAULT_CLASSES_DIR/$SELECTED_COURSE/Files"
+fi
+if [[ -n "$DIR_ARG" ]]; then
+  OUT_DIR="$(sanitize_path "$DIR_ARG")"
+fi
+if [[ -n "$TRANSCRIPT_DIR_ARG" ]]; then
+  TRANSCRIPT_DIR="$(sanitize_path "$TRANSCRIPT_DIR_ARG")"
+fi
+
+# ==============================================================================
+# INTERACTIVE WIZARD / MISSING INPUT PROMPTS
+# ==============================================================================
+if [[ -z "$MODE" ]]; then
+  if ! is_tty; then
+    print_help
+    exit 1
+  fi
+  echo "${C_CYAN}${C_BOLD}━━━ lecturedl Interactive Wizard ━━━${C_RESET}"
+  echo "  [1] Download .m3u8 HLS lecture stream (compress + transcribe)"
+  echo "  [2] Transcribe existing local video/audio file"
+  printf "Select mode [1/2] (default 1): "
+  IFS= read -r m_choice
+  case "$m_choice" in
+    2) MODE="transcribe" ;;
+    ""|1) MODE="dl" ;;
+    *)
+      echo "${C_RED}Error:${C_RESET} Invalid mode selection." >&2
+      exit 1
+      ;;
+  esac
+fi
+
+if [[ "$MODE" == "dl" ]]; then
+  if [[ -z "$SOURCE_INPUT" ]]; then
+    if ! is_tty; then
+      echo "${C_RED}Error:${C_RESET} Missing .m3u8 URL for 'lecturedl dl'." >&2
+      exit 1
+    fi
+    printf "Paste .m3u8 URL: "
+    IFS= read -r SOURCE_INPUT
+  fi
+  SOURCE_INPUT="$(sanitize_url "$SOURCE_INPUT")"
+  if [[ -z "$SOURCE_INPUT" ]]; then
+    echo "${C_RED}Error:${C_RESET} URL cannot be empty." >&2
+    exit 1
+  fi
+else
+  if [[ -z "$SOURCE_INPUT" ]]; then
+    if ! is_tty; then
+      echo "${C_RED}Error:${C_RESET} Missing file path for 'lecturedl transcribe'." >&2
+      exit 1
+    fi
+    printf "Enter local video/audio file path (drag & drop works): "
+    IFS= read -r SOURCE_INPUT
+  fi
+  SOURCE_INPUT="$(sanitize_path "$SOURCE_INPUT")"
+  if [[ -z "$SOURCE_INPUT" ]]; then
+    echo "${C_RED}Error:${C_RESET} File path cannot be empty." >&2
+    exit 1
+  fi
+  while [[ ! -f "$SOURCE_INPUT" ]]; do
+    echo "${C_RED}Error:${C_RESET} File not found: $SOURCE_INPUT" >&2
+    if ! is_tty; then
+      exit 1
+    fi
+    printf "Enter valid file path (or 'q' to quit): " >&2
+    IFS= read -r SOURCE_INPUT
+    [[ "$(to_lower "$SOURCE_INPUT")" == "q" ]] && exit 1
+    SOURCE_INPUT="$(sanitize_path "$SOURCE_INPUT")"
+  done
+fi
+
+if [[ -z "$OUT_DIR" ]]; then
+  if [[ "$MODE" == "transcribe" && -n "$SOURCE_INPUT" && -f "$SOURCE_INPUT" && -z "$COURSE_ARG" && -z "$DIR_ARG" ]]; then
+    # Default in transcribe CLI when no destination specified: alongside input or pick interactively in wizard
+    if (( ${#POSITIONALS[@]} > 1 )); then
+      OUT_DIR="$(dirname "$SOURCE_INPUT")"
+    elif is_tty; then
+      pick_destination || exit 1
+    else
+      OUT_DIR="$(dirname "$SOURCE_INPUT")"
+    fi
+  elif is_tty; then
+    pick_destination || exit 1
+  else
+    if [[ -d "$HOME/Downloads" ]]; then
+      OUT_DIR="$HOME/Downloads"
+    else
+      OUT_DIR="$PWD"
+    fi
+  fi
+fi
+
+# In wizard mode (no subcommand) or when --course was set interactively without --transcript-dir,
+# offer Notes/ vs Files/ if transcribing
+if [[ -n "$SELECTED_COURSE" && -z "$TRANSCRIPT_DIR" && "$NO_TRANSCRIBE" -eq 0 && ${#POSITIONALS[@]} -eq 0 ]] && is_tty; then
+  prompt_course_transcript_dir "$SELECTED_COURSE"
+fi
+
+if [[ -z "$TRANSCRIPT_DIR" ]]; then
+  TRANSCRIPT_DIR="$OUT_DIR"
+fi
+
+# Preset selection in pure wizard mode
+if (( ${#POSITIONALS[@]} == 0 )) && is_tty && [[ "$MODE" == "dl" || "$REENCODE" -eq 1 ]]; then
+  echo "" >&2
+  echo "${C_BOLD}Compression Preset:${C_RESET}" >&2
+  echo "  [1] lecture    (<=1080p, <=24fps, HEVC, AAC 96k) [default]" >&2
+  echo "  [2] compact    (<=720p, <=15fps, HEVC, AAC 64k mono)" >&2
+  echo "  [3] audio-only (AAC 64k mono .m4a + transcript)" >&2
+  printf "Choose [1/2/3] (default 1): " >&2
+  IFS= read -r p_choice
+  case "$p_choice" in
+    2) PRESET="compact" ;;
+    3) PRESET="audio-only" ;;
+    ""|1) PRESET="lecture" ;;
+  esac
+fi
+
+# Base filename resolution
+if [[ -z "$NAME_INPUT" ]]; then
+  if [[ "$MODE" == "transcribe" ]]; then
+    local_base="$(basename "$SOURCE_INPUT")"
+    default_base="$(sanitize_basename "$local_base")"
+  else
+    default_base="lecture-$(date '+%Y-%m-%d-%H%M%S')"
+  fi
+
+  if (( ${#POSITIONALS[@]} == 0 )) && is_tty; then
+    printf "Output filename [%s]: " "$default_base"
+    IFS= read -r NAME_INPUT
+    [[ -z "$NAME_INPUT" ]] && NAME_INPUT="$default_base"
+  elif [[ "$MODE" == "dl" ]] && is_tty && (( ${#POSITIONALS[@]} < 3 )); then
+    printf "Output filename [%s]: " "$default_base"
+    IFS= read -r NAME_INPUT
+    [[ -z "$NAME_INPUT" ]] && NAME_INPUT="$default_base"
+  else
+    NAME_INPUT="$default_base"
+  fi
+fi
+
+BASE_NAME="$(sanitize_basename "$NAME_INPUT")"
+if [[ -z "$BASE_NAME" ]]; then
+  BASE_NAME="lecture-$(date '+%Y-%m-%d-%H%M%S')"
+fi
+
+# ==============================================================================
+# UPFRONT DEPENDENCY CHECK & DIRECTORY SETUP
+# ==============================================================================
+check_dependencies
+
+mkdir -p "$OUT_DIR" "$TRANSCRIPT_DIR" || {
+  echo "${C_RED}Error:${C_RESET} Could not create output directories." >&2
+  exit 1
+}
+ensure_tmp_dir
+
+echo ""
+echo "${C_BLUE}${C_BOLD}━━━ Job Summary ━━━${C_RESET}"
+echo "  Mode           : $MODE"
+echo "  Source         : $SOURCE_INPUT"
+echo "  Output Dir     : $OUT_DIR"
+if [[ "$TRANSCRIPT_DIR" != "$OUT_DIR" ]]; then
+  echo "  Transcript Dir : $TRANSCRIPT_DIR"
+fi
+echo "  Base Name      : $BASE_NAME"
+echo "  Preset         : $PRESET"
+echo "  Transcribe     : $( (( NO_TRANSCRIBE )) && echo "no" || echo "yes ($WHISPER_BIN)" )"
+echo ""
+
+# ==============================================================================
+# STEP 1: DOWNLOAD / COMPRESS MEDIA
+# ==============================================================================
+SAVED_FILES=()
+MEDIA_OUT=""
+MEDIA_FOR_AUDIO="$SOURCE_INPUT"
+
+if [[ "$MODE" == "dl" || "$REENCODE" -eq 1 || "$PRESET" == "audio-only" ]]; then
+  if [[ "$PRESET" == "audio-only" ]]; then
+    MEDIA_EXT="m4a"
+  else
+    MEDIA_EXT="mp4"
+  fi
+  MEDIA_OUT="$OUT_DIR/$BASE_NAME.$MEDIA_EXT"
+  TMP_ENCODED="$TMP_DIR/encoded.$MEDIA_EXT"
+
+  step_label="Download & Compress ($PRESET)"
+  [[ "$MODE" == "transcribe" ]] && step_label="Compress / Extract ($PRESET)"
+
+  while true; do
+    echo "${C_CYAN}==> $step_label...${C_RESET}"
+    if run_encode_step "$SOURCE_INPUT" "$TMP_ENCODED" "$PRESET"; then
+      mv "$TMP_ENCODED" "$MEDIA_OUT"
+      MEDIA_FOR_AUDIO="$MEDIA_OUT"
+      SAVED_FILES+=("$MEDIA_OUT")
+      echo "${C_GREEN}Saved:${C_RESET} $MEDIA_OUT ($(human_size "$MEDIA_OUT"))"
+      break
+    fi
+
+    diagnose_error "$TMP_DIR/encode.err" "$step_label"
+    prompt_recovery "$step_label" 1
+    rec_rc=$?
+    if (( rec_rc == 0 )); then
+      continue
+    elif (( rec_rc == 2 )); then
+      echo "${C_YELLOW}Skipped:${C_RESET} $step_label"
+      MEDIA_OUT=""
+      break
+    else
+      exit 1
+    fi
+  done
+fi
+
+# ==============================================================================
+# STEP 2: TRANSCRIBE (WAV + WHISPER) & EMBED SUBTITLES
+# ==============================================================================
+SRT_OUT=""
+TXT_OUT=""
+
+if (( ! NO_TRANSCRIBE )); then
+  # If download was skipped and no media exists locally, cannot transcribe
+  if [[ "$MODE" == "dl" && -z "$MEDIA_OUT" && ! -f "$SOURCE_INPUT" ]]; then
+    echo "${C_YELLOW}Skipping transcription:${C_RESET} no local media available."
+  else
+    TMP_WAV="$TMP_DIR/audio.wav"
+    WAV_OK=0
+    while true; do
+      echo "${C_CYAN}==> Extracting 16kHz mono WAV for Whisper...${C_RESET}"
+      if run_wav_extract "$MEDIA_FOR_AUDIO" "$TMP_WAV" && [[ -s "$TMP_WAV" ]]; then
+        WAV_OK=1
+        break
+      fi
+      diagnose_error "$TMP_DIR/wav.err" "Audio Extraction"
+      prompt_recovery "Audio Extraction" 0
+      rec_rc=$?
+      if (( rec_rc == 0 )); then
+        continue
+      elif (( rec_rc == 2 )); then
+        echo "${C_YELLOW}Skipped:${C_RESET} Audio extraction & transcription"
+        break
+      else
+        exit 1
+      fi
+    done
+
+    if (( WAV_OK )); then
+      TMP_PREFIX="$TMP_DIR/transcript"
+      while true; do
+        echo "${C_CYAN}==> Transcribing with $WHISPER_BIN...${C_RESET}"
+        if run_whisper_step "$TMP_WAV" "$TMP_PREFIX"; then
+          if [[ -s "${TMP_PREFIX}.srt" ]]; then
+            SRT_OUT="$TRANSCRIPT_DIR/$BASE_NAME.srt"
+            rm -f "$SRT_OUT"
+            cp "${TMP_PREFIX}.srt" "$SRT_OUT"
+            chmod 444 "$SRT_OUT" 2>/dev/null || true
+            SAVED_FILES+=("$SRT_OUT")
+          fi
+          if [[ -f "${TMP_PREFIX}.txt" ]]; then
+            TXT_OUT="$TRANSCRIPT_DIR/$BASE_NAME.txt"
+            rm -f "$TXT_OUT"
+            write_formatted_txt "${TMP_PREFIX}.txt" "$TXT_OUT" "$BASE_NAME" "$SOURCE_INPUT" "$SELECTED_COURSE"
+            chmod 444 "$TXT_OUT" 2>/dev/null || true
+            SAVED_FILES+=("$TXT_OUT")
+          fi
+          break
+        fi
+        diagnose_error "$TMP_DIR/whisper.err" "Whisper Transcription"
+        prompt_recovery "Whisper Transcription" 0
+        rec_rc=$?
+        if (( rec_rc == 0 )); then
+          continue
+        elif (( rec_rc == 2 )); then
+          echo "${C_YELLOW}Skipped:${C_RESET} Whisper transcription"
+          break
+        else
+          exit 1
+        fi
+      done
+    fi
+  fi
+fi
+
+# Embed SRT into MP4 if applicable
+if (( ! NO_EMBED )) && [[ -n "$SRT_OUT" && -s "$SRT_OUT" ]]; then
+  EMBED_SRC=""
+  EMBED_DEST=""
+  if [[ -n "$MEDIA_OUT" && "$MEDIA_OUT" == *.mp4 && -f "$MEDIA_OUT" ]]; then
+    EMBED_SRC="$MEDIA_OUT"
+    EMBED_DEST="$MEDIA_OUT"
+  elif [[ "$MODE" == "transcribe" && "$REENCODE" -eq 0 && "$PRESET" != "audio-only" ]]; then
+    src_lower="$(to_lower "$SOURCE_INPUT")"
+    if [[ "$src_lower" == *.mp4 && -f "$SOURCE_INPUT" ]]; then
+      EMBED_SRC="$SOURCE_INPUT"
+      EMBED_DEST="$OUT_DIR/$BASE_NAME.mp4"
+    fi
+  fi
+
+  if [[ -n "$EMBED_SRC" && -n "$EMBED_DEST" ]]; then
+    TMP_MUXED="$TMP_DIR/muxed.mp4"
+    while true; do
+      echo "${C_CYAN}==> Embedding mov_text closed captions into MP4...${C_RESET}"
+      if run_embed_step "$EMBED_SRC" "$SRT_OUT" "$TMP_MUXED" && [[ -s "$TMP_MUXED" ]]; then
+        mv "$TMP_MUXED" "$EMBED_DEST"
+        # Ensure EMBED_DEST is listed in SAVED_FILES
+        already=0
+        if (( ${#SAVED_FILES[@]} > 0 )); then
+          for f in "${SAVED_FILES[@]}"; do
+            if [[ "$f" == "$EMBED_DEST" ]]; then
+              already=1
+              break
+            fi
+          done
+        fi
+        (( already == 0 )) && SAVED_FILES+=("$EMBED_DEST")
+        break
+      fi
+      diagnose_error "$TMP_DIR/embed.err" "Subtitle Embedding"
+      prompt_recovery "Subtitle Embedding" 0
+      rec_rc=$?
+      if (( rec_rc == 0 )); then
+        continue
+      elif (( rec_rc == 2 )); then
+        echo "${C_YELLOW}Skipped:${C_RESET} Subtitle embedding (.srt still saved separately)"
+        break
+      else
+        exit 1
+      fi
+    done
+  fi
+fi
+
+# Auto-summarize transcript to Notes/<stem>-summary.md when enabled
+if [[ -z "$AUTO_SUMMARIZE" ]]; then
+  if [[ -n "${LECTUREDL_AUTO_SUMMARIZE:-}" ]]; then
+    AUTO_SUMMARIZE="$LECTUREDL_AUTO_SUMMARIZE"
+  elif [[ -f "$CANVAS_SYNC_CFG" ]]; then
+    cfg_sum="$(awk -F= '/^[[:space:]]*(export[[:space:]]+)?LECTUREDL_AUTO_SUMMARIZE=/{gsub(/["'\''[:space:]]/,"",$2); v=$2} END{print v}' "$CANVAS_SYNC_CFG" 2>/dev/null || true)"
+    [[ -n "$cfg_sum" ]] && AUTO_SUMMARIZE="$cfg_sum"
+  fi
+fi
+if [[ -z "$AUTO_SUMMARIZE" ]]; then
+  if [[ -n "$SELECTED_COURSE" && "$NO_TRANSCRIBE" -eq 0 ]]; then
+    AUTO_SUMMARIZE=1
+  else
+    AUTO_SUMMARIZE=0
+  fi
+fi
+
+if [[ "$AUTO_SUMMARIZE" == "1" && -n "$TXT_OUT" && -s "$TXT_OUT" && -n "$SELECTED_COURSE" ]]; then
+  VAULT_ASK_BIN=""
+  if [[ -x "$HOME/.local/bin/vault-ask" ]]; then
+    VAULT_ASK_BIN="$HOME/.local/bin/vault-ask"
+  elif [[ -x "$HOME/dotfiles/bin/.local/bin/vault-ask" ]]; then
+    VAULT_ASK_BIN="$HOME/dotfiles/bin/.local/bin/vault-ask"
+  fi
+  if [[ -n "$VAULT_ASK_BIN" ]] && command -v ollama >/dev/null 2>&1; then
+    echo "${C_CYAN}==> Generating cached summary via vault-ask...${C_RESET}"
+    if "$VAULT_ASK_BIN" --course "$SELECTED_COURSE" --summarize-file "$TXT_OUT" >/dev/null; then
+      sum_cand="$VAULT_CLASSES_DIR/$SELECTED_COURSE/Notes/$BASE_NAME-summary.md"
+      if [[ -s "$sum_cand" ]]; then
+        SAVED_FILES+=("$sum_cand")
+        echo "${C_GREEN}Cached Summary:${C_RESET} $sum_cand"
+      fi
+    else
+      echo "${C_YELLOW}Note:${C_RESET} Auto-summary skipped (run 'vault-ask --course $SELECTED_COURSE --summarize-file \"$TXT_OUT\"' later)." >&2
+    fi
+  fi
+fi
+
+# ==============================================================================
+# SUMMARY BOX
+# ==============================================================================
+echo ""
+echo "${C_GREEN}${C_BOLD}┌────────────────────────────────────────────────────────────────────┐${C_RESET}"
+echo "${C_GREEN}${C_BOLD}│ lecturedl Complete                                                 │${C_RESET}"
+echo "${C_GREEN}${C_BOLD}├────────────────────────────────────────────────────────────────────┤${C_RESET}"
+if (( ${#SAVED_FILES[@]} == 0 )); then
+  echo "${C_YELLOW}│ No output files were created.                                      │${C_RESET}"
+else
+  for f in "${SAVED_FILES[@]}"; do
+    sz="$(human_size "$f")"
+    printf "  • %-54s (%s)\n" "$f" "$sz"
+  done
+fi
+echo "${C_GREEN}${C_BOLD}└────────────────────────────────────────────────────────────────────┘${C_RESET}"
+exit 0
