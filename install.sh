@@ -3,13 +3,22 @@
 #
 #   ./install.sh             install missing deps + MLX venv + Whisper + ui.json
 #   ./install.sh --dry-run   describe what would happen without changing anything
+#   ./install.sh --skip-brew skip the Homebrew ffmpeg/whisper-cpp/uv install
+#                            (the dotfiles Brewfile already owns these)
+#   ./install.sh --skip-link skip symlinking the CLIs into ~/.local/bin
+#                            (the dotfiles stow package provides the wrappers)
 #
-# Idempotent: each step checks for what it needs before acting.
+# Idempotent: each step checks for what it needs before acting. Exits non-zero
+# when a step it attempted actually failed (Whisper download, MLX venv build,
+# required brew install), so the caller can retry only the missing pieces.
 
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DRY_RUN=0
+SKIP_BREW=0
+SKIP_LINK=0
+failed=0
 
 WHISPER_DIR="$HOME/.local/share/whisper"
 WHISPER_MODEL="$WHISPER_DIR/ggml-large-v3-turbo.bin"
@@ -29,7 +38,9 @@ warn() { printf '    [warn] %s\n' "$*" >&2; }
 for arg in "$@"; do
   case "$arg" in
     --dry-run|--check) DRY_RUN=1 ;;
-    -h|--help) echo "Usage: ./install.sh [--dry-run]"; exit 0 ;;
+    --skip-brew)       SKIP_BREW=1 ;;
+    --skip-link)       SKIP_LINK=1 ;;
+    -h|--help) echo "Usage: ./install.sh [--dry-run] [--skip-brew] [--skip-link]"; exit 0 ;;
     *) echo "Unknown option: $arg" >&2; exit 1 ;;
   esac
 done
@@ -43,7 +54,9 @@ fi
 # 1. Homebrew CLI dependencies (unprivileged; Homebrew itself must exist)
 # ---------------------------------------------------------------------------
 step "Checking Homebrew CLI dependencies (ffmpeg, whisper-cpp, uv)"
-if ! command -v brew >/dev/null 2>&1; then
+if (( SKIP_BREW )); then
+  note "Skipping Homebrew deps (--skip-brew): the caller's Brewfile owns ffmpeg/whisper-cpp/uv."
+elif ! command -v brew >/dev/null 2>&1; then
   note "Homebrew not found — skipping ffmpeg/whisper-cpp/uv install."
   note "Install Homebrew (https://brew.sh), then re-run this script."
 else
@@ -55,7 +68,14 @@ else
       note "[dry-run] would run: brew install $formula"
     else
       log "    Installing $formula via Homebrew..."
-      brew install "$formula" || warn "$formula install failed (may be optional)"
+      if ! brew install "$formula"; then
+        if [[ "$formula" == "uv" ]]; then
+          warn "$formula install failed (optional; the python3 -m venv fallback will be used)"
+        else
+          warn "$formula install failed (required for lecturedl transcription)"
+          failed=1
+        fi
+      fi
     fi
   done
   # whisper-cpp formula exposes `whisper-cli`; also accept the legacy name.
@@ -82,19 +102,23 @@ elif (( DRY_RUN )); then
 else
   mkdir -p "$(dirname "$MLX_VENV")"
   if command -v uv >/dev/null 2>&1; then
-    uv venv "$MLX_VENV" || warn "uv venv creation failed; vault-ai will fall back to Ollama."
+    uv venv "$MLX_VENV" || true
     if [[ -d "$MLX_VENV" ]]; then
-      uv pip install --python "$MLX_VENV/bin/python" --upgrade mlx-lm || \
-        warn "mlx-lm install via uv failed; vault-ai will fall back to Ollama."
+      uv pip install --python "$MLX_VENV/bin/python" --upgrade mlx-lm || true
     fi
   elif command -v python3 >/dev/null 2>&1; then
-    python3 -m venv "$MLX_VENV" || warn "python3 venv creation failed; vault-ai will fall back to Ollama."
+    python3 -m venv "$MLX_VENV" || true
     if [[ -x "$MLX_VENV/bin/pip" ]]; then
-      "$MLX_VENV/bin/pip" install -q --upgrade mlx-lm || \
-        warn "mlx-lm install via pip failed; vault-ai will fall back to Ollama."
+      "$MLX_VENV/bin/pip" install -q --upgrade mlx-lm || true
     fi
   else
     warn "No uv/python3 available to build the MLX venv."
+  fi
+  if [[ -x "$MLX_VENV/bin/mlx_lm.server" ]]; then
+    ok "MLX venv ready: $MLX_VENV/bin/mlx_lm.server"
+  else
+    warn "MLX venv could not be built (vault-ai will fall back to Ollama)."
+    failed=1
   fi
 fi
 
@@ -127,10 +151,12 @@ else
     else
       rm -f "${WHISPER_MODEL}.tmp"
       warn "Downloaded Whisper model too small ($dl_bytes bytes); removed."
+      failed=1
     fi
   else
     rm -f "${WHISPER_MODEL}.tmp"
     warn "Failed to download Whisper model (check your connection)."
+    failed=1
   fi
 fi
 
@@ -190,22 +216,26 @@ fi
 # 5. Make the CLI tools available on PATH (symlink into ~/.local/bin)
 # ---------------------------------------------------------------------------
 step "Linking study-desk CLI tools into ~/.local/bin"
-mkdir -p "$HOME/.local/bin"
-for tool in course vault-ai vault-ask canvas-sync lecturedl; do
-  src="$REPO_DIR/bin/$tool"
-  dst="$HOME/.local/bin/$tool"
-  [[ -e "$src" ]] || { warn "missing $src"; continue; }
-  if [[ -L "$dst" && "$(readlink "$dst")" = "$src" ]]; then
-    ok "$tool already linked"
-  elif [[ -e "$dst" || -L "$dst" ]]; then
-    note "$tool already exists at $dst (left untouched)"
-  elif (( DRY_RUN )); then
-    note "[dry-run] would symlink $dst -> $src"
-  else
-    ln -s "$src" "$dst"
-    ok "linked $tool -> $src"
-  fi
-done
+if (( SKIP_LINK )); then
+  note "Skipping ~/.local/bin links (--skip-link): the dotfiles stow package provides the wrappers."
+else
+  mkdir -p "$HOME/.local/bin"
+  for tool in course vault-ai vault-ask canvas-sync lecturedl; do
+    src="$REPO_DIR/bin/$tool"
+    dst="$HOME/.local/bin/$tool"
+    [[ -e "$src" ]] || { warn "missing $src"; continue; }
+    if [[ -L "$dst" && "$(readlink "$dst")" = "$src" ]]; then
+      ok "$tool already linked"
+    elif [[ -e "$dst" || -L "$dst" ]]; then
+      note "$tool already exists at $dst (left untouched)"
+    elif (( DRY_RUN )); then
+      note "[dry-run] would symlink $dst -> $src"
+    else
+      ln -s "$src" "$dst"
+      ok "linked $tool -> $src"
+    fi
+  done
+fi
 
 # ---------------------------------------------------------------------------
 # 6. Runtime dependency audit (every external command the tools may call)
@@ -276,3 +306,11 @@ fi
 if [[ -f "$UI_PREFS" ]]; then
   note "Preferences: $UI_PREFS"
 fi
+
+if (( failed )); then
+  echo ""
+  echo "study-desk setup finished with errors (see the [warn] lines above)."
+  echo "Re-run this script to retry only the missing pieces."
+  exit 1
+fi
+exit 0
