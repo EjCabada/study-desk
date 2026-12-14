@@ -29,6 +29,7 @@ import sqlite3
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -106,6 +107,10 @@ TOGGLE_STUDY_CANDIDATES = (
 DEFAULT_EDITOR = "/opt/homebrew/bin/nvim"
 
 EXAM_RE = re.compile(r"\b(quiz|exam|midterm|final|test|check-in)\b", re.IGNORECASE)
+ASSIGNMENT_RE = re.compile(
+    r"\b(assignment|homework|hw|project|lab|paper|essay|report|worksheet|problem\s*set|pset|discussion|reading|submission|draft|milestone)\b",
+    re.IGNORECASE,
+)
 SUMMARY_CAP = 3
 
 
@@ -678,6 +683,12 @@ class CourseStore:
 
         kind_meta = meta.get("kind", "").lower()
         kind = "exam" if (kind_meta == "exam" or EXAM_RE.search(title)) else "assignment"
+        if kind == "exam":
+            category = "exam"
+        elif kind_meta in ("assignment", "homework", "project") or ASSIGNMENT_RE.search(title):
+            category = "assignment"
+        else:
+            category = "other"
 
         uid = meta.get("uid", "")
         due_str = meta.get("due", "")
@@ -698,6 +709,7 @@ class CourseStore:
 
         return {
             "kind": kind,
+            "category": category,
             "course": course_name,
             "title": title,
             "path": fpath,
@@ -1167,23 +1179,41 @@ def build_middle_rows(
     expanded: Dict[str, bool],
     search_query: str = "",
     folder_state: Optional[Dict[str, bool]] = None,
+    section_limits: Optional[Dict[str, int]] = None,
+    preview_limit: int = 5,
+    page_size: int = 10,
 ) -> List[Dict[str, Any]]:
-    """Build the middle pane as five distinct, collapsible sections.
+    """Build the middle pane as distinct, collapsible sections.
 
-    Course Docs -> Assignments & Exams -> Notes -> Transcripts -> AI Chats.
-    Generated summaries live in `.ai/` and never appear in any list.
+    Course Docs -> Assignments & Homework -> Tests & Quizzes -> (Other Tasks) ->
+    Notes -> Transcripts -> AI Chats.
+    In non-search mode each section caps at `preview_limit` (default 5, with
+    open items shown first in task sections) and emits a selectable `load_more`
+    row so the user can reveal `page_size` (default 10) at a time.
+    Generated summaries live in `AI/summaries/` and never appear in any list.
     """
     if not course:
         return []
     folder_state = folder_state or {}
+    limits = section_limits or {}
+    cap_default = max(1, int(preview_limit))
+    step = max(1, int(page_size))
 
     q = (search_query or "").strip()
     exams = course.get("exams", [])
     assigns = course.get("assignments", [])
+    hw_assigns = [it for it in assigns if it.get("category", "assignment") != "other"]
+    other_tasks = [it for it in assigns if it.get("category") == "other"]
     docs = course.get("docs", [])
     notes = course.get("notes", [])
     transcripts = course.get("transcripts", [])
     ai_chats = course.get("ai_chats", [])
+
+    task_sort_key = lambda it: (
+        1 if it.get("completed") else 0,
+        it.get("due_epoch") or 9999999999,
+        it.get("title", ""),
+    )
 
     def _fuzzy(items: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
         return [i for i in items if fuzzy_match(q, " ".join(
@@ -1200,50 +1230,78 @@ def build_middle_rows(
         if rows:
             rows.append({"kind": "spacer"})
         is_open = True if force_open else bool(expanded.get(section, True))
+        all_items = list(items)
         rows.append({
             "kind": "section_toggle",
             "section": section,
             "label": label,
-            "count": len(items),
+            "count": len(all_items),
             "open": is_open,
         })
-        if not items:
+        if not all_items:
             if is_open:
                 rows.append({"kind": "section_empty", "label": label})
             return
         if not is_open:
             return
+
+        shown_items = all_items
+        if not force_open and section not in limits and section in ("assignments", "exams", "other"):
+            open_only = [it for it in all_items if not it.get("completed")]
+            if open_only:
+                shown_items = open_only
+
+        hidden_extra = 0
+        if not force_open:
+            lim = max(1, int(limits.get(section, cap_default)))
+            if len(shown_items) > lim:
+                shown_items = shown_items[:lim]
+            hidden_extra = max(0, len(all_items) - len(shown_items))
+            if hidden_extra == 0 and len(shown_items) < len(all_items):
+                hidden_extra = len(all_items) - len(shown_items)
+
         if not use_tree:
-            rows.extend(items)
-            return
-        root_items, tree = _group_by_folder(items)
-        rows.extend(root_items)
+            rows.extend(shown_items)
+        else:
+            root_items, tree = _group_by_folder(shown_items)
+            rows.extend(root_items)
 
-        def _emit(path: str, depth: int) -> None:
-            node = tree[path]
-            folder_open = bool(folder_state.get(path, True))
+            def _emit(path: str, depth: int) -> None:
+                node = tree[path]
+                folder_open = bool(folder_state.get(path, True))
+                rows.append({
+                    "kind": "folder",
+                    "subfolder": path,
+                    "label": path.rsplit("/", 1)[-1],
+                    "depth": depth,
+                    "count": len(node["items"]) + sum(len(tree[c]["items"]) for c in node["children"]),
+                    "open": folder_open,
+                })
+                if not folder_open:
+                    return
+                for it in node["items"]:
+                    rows.append({**it, "folder_depth": depth})
+                for child in node["children"]:
+                    _emit(child, depth + 1)
+
+            for top in sorted((p for p in tree if "/" not in p), key=str.lower):
+                _emit(top, 0)
+
+        if not force_open and hidden_extra > 0:
+            next_n = min(step, hidden_extra)
             rows.append({
-                "kind": "folder",
-                "subfolder": path,
-                "label": path.rsplit("/", 1)[-1],
-                "depth": depth,
-                "count": len(node["items"]) + sum(len(tree[c]["items"]) for c in node["children"]),
-                "open": folder_open,
+                "kind": "load_more",
+                "section": section,
+                "shown": len(shown_items),
+                "total": len(all_items),
+                "next_step": step,
+                "label": f"Show {next_n} more ({hidden_extra} hidden · {len(all_items)} total)",
             })
-            if not folder_open:
-                return
-            for it in node["items"]:
-                rows.append({**it, "folder_depth": depth})
-            for child in node["children"]:
-                _emit(child, depth + 1)
-
-        for top in sorted((p for p in tree if "/" not in p), key=str.lower):
-            _emit(top, 0)
 
     rows: List[Dict[str, Any]] = []
 
     if q:
-        # Search shows matches in their real sections and ignores collapse state.
+        # Search shows matches in their real sections and ignores collapse/limit state.
         doc_items = list(_fuzzy(docs))
         if not course.get("has_syllabus"):
             doc_items.append({
@@ -1252,8 +1310,13 @@ def build_middle_rows(
                 "title": "Import Syllabus",
             })
         _append_section(rows, "docs", "Course Docs", doc_items, force_open=True)
-        _append_section(rows, "assignments", "Assignments & Exams",
-                        _fuzzy(exams) + _fuzzy(assigns), force_open=True)
+        _append_section(rows, "assignments", "Assignments & Homework",
+                        _fuzzy(hw_assigns), force_open=True)
+        _append_section(rows, "exams", "Tests & Quizzes",
+                        _fuzzy(exams), force_open=True)
+        other_hits = _fuzzy(other_tasks)
+        if other_hits:
+            _append_section(rows, "other", "Other Tasks", other_hits, force_open=True)
         _append_section(rows, "notes", "Notes", _fuzzy(notes), use_tree=True, force_open=True)
         _append_section(rows, "transcripts", "Transcripts", _fuzzy(transcripts),
                         use_tree=True, force_open=True)
@@ -1269,7 +1332,10 @@ def build_middle_rows(
             "title": "Import Syllabus",
         })
     _append_section(rows, "docs", "Course Docs", doc_items)
-    _append_section(rows, "assignments", "Assignments & Exams", list(exams) + list(assigns))
+    _append_section(rows, "assignments", "Assignments & Homework", sorted(hw_assigns, key=task_sort_key))
+    _append_section(rows, "exams", "Tests & Quizzes", sorted(exams, key=task_sort_key))
+    if other_tasks:
+        _append_section(rows, "other", "Other Tasks", sorted(other_tasks, key=task_sort_key))
     _append_section(rows, "notes", "Notes", notes, use_tree=True)
     _append_section(rows, "transcripts", "Transcripts", transcripts, use_tree=True)
 
@@ -1285,14 +1351,30 @@ def build_due_soon_rows(
     search_query: str = "",
     days_ahead: int = 14,
     now_ts: Optional[float] = None,
+    view_mode: str = "separated",
+    expanded: Optional[Dict[str, bool]] = None,
+    section_limits: Optional[Dict[str, int]] = None,
+    preview_limit: int = 15,
+    page_size: int = 10,
 ) -> List[Dict[str, Any]]:
-    """Aggregate overdue & upcoming open tasks (within N days) across all courses."""
+    """Aggregate overdue & upcoming open tasks across all courses.
+
+    Supports `view_mode="separated"` (Assignments & Projects separated from
+    Quizzes & Exams, plus Overdue) and `view_mode="timeline"` (chronological
+    horizon bands: Overdue, Today & Tomorrow, This Week, Next Week, Later).
+    """
     now_val = now_ts if now_ts is not None else time.time()
     cutoff = now_val + days_ahead * 86400
     q = (search_query or "").strip()
+    exp = expanded or {}
+    limits = section_limits or {}
+    cap_default = max(1, int(preview_limit))
+    step = max(1, int(page_size))
 
     overdue: List[Dict[str, Any]] = []
-    upcoming: List[Dict[str, Any]] = []
+    upcoming_assigns: List[Dict[str, Any]] = []
+    upcoming_exams: List[Dict[str, Any]] = []
+    upcoming_other: List[Dict[str, Any]] = []
     for c in courses:
         for lst_key in ("exams", "assignments"):
             for item in c.get(lst_key, []):
@@ -1307,21 +1389,124 @@ def build_due_soon_rows(
                 cloned["show_course_tag"] = True
                 if ep < now_val:
                     overdue.append(cloned)
+                elif cloned.get("kind") == "exam":
+                    upcoming_exams.append(cloned)
+                elif cloned.get("category") == "other":
+                    upcoming_other.append(cloned)
                 else:
-                    upcoming.append(cloned)
+                    upcoming_assigns.append(cloned)
 
-    overdue.sort(key=lambda x: (x.get("due_epoch") or 0, x.get("title", "")))
-    upcoming.sort(key=lambda x: (x.get("due_epoch") or 0, x.get("title", "")))
+    sort_key = lambda x: (x.get("due_epoch") or 0, x.get("title", ""))
+    overdue.sort(key=sort_key)
+    upcoming_assigns.sort(key=sort_key)
+    upcoming_exams.sort(key=sort_key)
+    upcoming_other.sort(key=sort_key)
 
-    rows: List[Dict[str, Any]] = []
+    if view_mode == "timeline":
+        combined = sorted(overdue + upcoming_assigns + upcoming_exams + upcoming_other, key=sort_key)
+        if not combined:
+            return [
+                {"kind": "header", "label": f"Timeline · Next {days_ahead} Days (0)"},
+                {"kind": "empty_hint", "label": "(no upcoming deadlines — clear schedule!)"},
+            ]
+        lim = max(1, int(limits.get("due_timeline", cap_default))) if not q else len(combined)
+        shown = combined[:lim]
+        buckets: List[Tuple[str, List[Dict[str, Any]]]] = [
+            ("▲ Overdue", []),
+            ("● Today & Tomorrow", []),
+            ("◐ This Week (3–7d)", []),
+            ("◑ Next Week (8–14d)", []),
+            ("○ Later This Month (15–30d)", []),
+        ]
+        for it in shown:
+            ep = float(it.get("due_epoch") or 0)
+            row = {**it, "timeline_row": True}
+            if ep < now_val:
+                buckets[0][1].append(row)
+            elif ep <= now_val + 2 * 86400:
+                buckets[1][1].append(row)
+            elif ep <= now_val + 7 * 86400:
+                buckets[2][1].append(row)
+            elif ep <= now_val + 14 * 86400:
+                buckets[3][1].append(row)
+            else:
+                buckets[4][1].append(row)
+
+        rows: List[Dict[str, Any]] = []
+        for label, items_in_band in buckets:
+            if not items_in_band:
+                continue
+            if rows:
+                rows.append({"kind": "spacer"})
+            rows.append({"kind": "header", "label": f"{label} · {len(items_in_band)}"})
+            rows.extend(items_in_band)
+        hidden = len(combined) - len(shown)
+        if not q and hidden > 0:
+            next_n = min(step, hidden)
+            rows.append({
+                "kind": "load_more",
+                "section": "due_timeline",
+                "shown": len(shown),
+                "total": len(combined),
+                "next_step": step,
+                "label": f"Show {next_n} more ({hidden} hidden · {len(combined)} total)",
+            })
+        return rows
+
+    def _emit_due_section(
+        out: List[Dict[str, Any]],
+        section: str,
+        label: str,
+        items: List[Dict[str, Any]],
+    ) -> None:
+        if out:
+            out.append({"kind": "spacer"})
+        is_open = True if q else bool(exp.get(section, True))
+        out.append({
+            "kind": "section_toggle",
+            "section": section,
+            "label": label,
+            "count": len(items),
+            "open": is_open,
+        })
+        if not items:
+            if is_open:
+                out.append({"kind": "section_empty", "label": label})
+            return
+        if not is_open:
+            return
+        lim = len(items) if q else max(1, int(limits.get(section, cap_default)))
+        shown = items[:lim]
+        out.extend(shown)
+        hidden = len(items) - len(shown)
+        if not q and hidden > 0:
+            next_n = min(step, hidden)
+            out.append({
+                "kind": "load_more",
+                "section": section,
+                "shown": len(shown),
+                "total": len(items),
+                "next_step": step,
+                "label": f"Show {next_n} more ({hidden} hidden · {len(items)} total)",
+            })
+
+    rows = []
     if overdue:
-        rows.append({"kind": "header", "label": f"Overdue ({len(overdue)})"})
-        rows.extend(overdue)
-        if upcoming:
-            rows.append({"kind": "spacer"})
-    if upcoming:
-        rows.append({"kind": "header", "label": f"Due in Next {days_ahead} Days ({len(upcoming)})"})
-        rows.extend(upcoming)
+        _emit_due_section(rows, "due_overdue", "Overdue", overdue)
+    if upcoming_assigns or upcoming_exams or upcoming_other:
+        _emit_due_section(
+            rows, "due_assignments",
+            f"Assignments & Homework ({days_ahead}d)", upcoming_assigns,
+        )
+        _emit_due_section(
+            rows, "due_exams",
+            f"Tests & Quizzes ({days_ahead}d)", upcoming_exams,
+        )
+        if upcoming_other:
+            _emit_due_section(
+                rows, "due_other",
+                f"Other Tasks ({days_ahead}d)", upcoming_other,
+            )
     if not rows:
         rows.append({"kind": "header", "label": f"Due in Next {days_ahead} Days (0)"})
         rows.append({"kind": "empty_hint", "label": "(no upcoming deadlines — clear schedule!)"})
@@ -1447,6 +1632,14 @@ ACTION_GROUPS: Tuple[Tuple[str, Tuple[Tuple[str, str, str], ...]], ...] = (
             ("d", "Download / Transcribe", "lecture_dl"),
         ),
     ),
+    (
+        "Due Soon",
+        (
+            ("W", "Cycle Window (7d/14d/30d)", "due_window"),
+            ("V", "Toggle View (By Type/Timeline)", "due_view"),
+            ("P", "Toggle AI Study Planner", "toggle_planner"),
+        ),
+    ),
 )
 
 ACTION_FLAT: Tuple[Tuple[str, str, str], ...] = tuple(
@@ -1461,6 +1654,9 @@ class CourseTUI:
 
         self.config_env = self._load_config_env()
         self.ui_prefs = ui.load_ui_prefs(config_env=self.config_env)
+        self.class_preview_limit = int(self.ui_prefs.get("class_preview_limit") or ui.DEFAULT_CLASS_PREVIEW_LIMIT)
+        self.class_page_size = int(self.ui_prefs.get("class_page_size") or ui.DEFAULT_CLASS_PAGE_SIZE)
+        self.due_preview_limit = int(self.ui_prefs.get("due_preview_limit") or ui.DEFAULT_DUE_PREVIEW_LIMIT)
         self._apply_os_hooks()
         # Cold start is a navigator, never a reader: focus the course list, land on
         # ★ Due Soon, keep the preview closed. `p`/`z`/`2`/`3` open it on demand,
@@ -1482,10 +1678,28 @@ class CourseTUI:
         self.vim = ui.VimNav(half=5)
 
         self.expanded: Dict[str, bool] = {
-            "docs": True, "assignments": True, "notes": True,
-            "transcripts": True, "ai_chats": True,
+            "docs": True, "assignments": True, "exams": True, "other": True,
+            "notes": True, "transcripts": True, "ai_chats": True,
         }
         self.folder_state: Dict[str, bool] = {}
+        self.section_limits: Dict[str, int] = {}
+        self.class_preview_limit = int(self.ui_prefs.get("class_preview_limit") or ui.DEFAULT_CLASS_PREVIEW_LIMIT)
+        self.class_page_size = int(self.ui_prefs.get("class_page_size") or ui.DEFAULT_CLASS_PAGE_SIZE)
+        self.due_preview_limit = int(self.ui_prefs.get("due_preview_limit") or ui.DEFAULT_DUE_PREVIEW_LIMIT)
+        self.due_days: int = 14
+        self.due_view: str = "separated"
+        self.due_expanded: Dict[str, bool] = {
+            "due_overdue": True, "due_assignments": True,
+            "due_exams": True, "due_other": True,
+        }
+        self.due_limits: Dict[str, int] = {}
+        self.show_planner: bool = False
+        self._planner_cache: Dict[str, str] = {}
+        self._planner_state: str = "idle"
+        self._planner_text: str = ""
+        self._planner_scroll: int = 0
+        self._planner_lock = threading.Lock()
+        self._planner_key: str = ""
         self.search_query = ""
         self.searching = False
         self._reset_course_state()
@@ -1598,10 +1812,12 @@ class CourseTUI:
         self.item_scroll = 0
         self.preview_scroll = 0
         self.expanded = {
-            "docs": True, "assignments": True, "notes": True,
-            "transcripts": True, "ai_chats": True,
+            "docs": True, "assignments": True, "exams": True, "other": True,
+            "notes": True, "transcripts": True, "ai_chats": True,
         }
         self.folder_state = {}
+        self.section_limits = {}
+        self.due_limits = {}
         # Land on the first real file, not on a section header; users can still
         # arrow up onto the header to collapse the section.
         try:
@@ -1609,6 +1825,7 @@ class CourseTUI:
                 if row.get("kind") not in (
                     "section_toggle", "header", "spacer", "section_empty",
                     "action_import_syllabus", "action_move_item", "folder",
+                    "load_more",
                 ):
                     self.item_idx = i
                     break
@@ -1723,7 +1940,7 @@ class CourseTUI:
         self._persist_panes()
 
     def _due_soon_count(self) -> int:
-        cutoff = time.time() + 14 * 86400
+        cutoff = time.time() + self.due_days * 86400
         cnt = 0
         for c in self.store.courses:
             for k in ("exams", "assignments"):
@@ -1770,9 +1987,24 @@ class CourseTUI:
 
     def _middle_rows(self) -> List[Dict[str, Any]]:
         if self._is_due_soon_active():
-            return build_due_soon_rows(self.store.courses, self.search_query)
+            return build_due_soon_rows(
+                self.store.courses,
+                self.search_query,
+                days_ahead=self.due_days,
+                view_mode=self.due_view,
+                expanded=self.due_expanded,
+                section_limits=self.due_limits,
+                preview_limit=self.due_preview_limit,
+                page_size=self.class_page_size,
+            )
         return build_middle_rows(
-            self._active_course(), self.expanded, self.search_query, self.folder_state
+            self._active_course(),
+            self.expanded,
+            self.search_query,
+            self.folder_state,
+            section_limits=self.section_limits,
+            preview_limit=self.class_preview_limit,
+            page_size=self.class_page_size,
         )
 
     @staticmethod
@@ -1931,17 +2163,21 @@ class CourseTUI:
             ("Space", "Keys"),
             ("q", "Quit"),
         ]
-        if self.show_preview and self._item_summary(self._selected_middle_item())[0]:
+        if self._is_due_soon_active():
+            hints.insert(-2, ("W", f"{self.due_days}d"))
+            hints.insert(-2, ("V", "Timeline" if self.due_view == "separated" else "By Type"))
+            hints.insert(-2, ("P", "Planner"))
+        elif self.show_preview and self._item_summary(self._selected_middle_item())[0]:
             hints.insert(-2, ("e", "Summary"))
         return hints
 
     def _breadcrumb(self) -> str:
         c = self._active_course()
-        base = "★ Due Soon" if self._is_due_soon_active() else (c["name"] if c else "No Courses")
+        base = f"★ Due Soon · {self.due_days}d" if self._is_due_soon_active() else (c["name"] if c else "No Courses")
         item = self._selected_middle_item()
         skip = ("empty_hint", "header", "section_empty", "spacer",
                 "action_import_syllabus", "action_move_item",
-                "toggle_section", "section_toggle")
+                "toggle_section", "section_toggle", "load_more")
         if item and item.get("kind") not in skip:
             name = item.get("display_name") or item.get("title") or item.get("label") or ""
             if item.get("kind") == "folder":
@@ -1957,7 +2193,7 @@ class CourseTUI:
             return self.status_msg
         rows = self._middle_rows()
         total = len([r for r in rows if self._is_selectable(r)
-                     and r.get("kind") != "section_toggle"])
+                     and r.get("kind") not in ("section_toggle", "load_more")])
         hidden = []
         if not self.show_sidebar:
             hidden.append("lists hidden (b)")
@@ -1968,14 +2204,14 @@ class CourseTUI:
         return f"{self._breadcrumb()}    {items}{suffix}"
 
     # ------------------------------------------------------------- home screen
-    # Pure ASCII: no UTF-8 box-drawing/block glyphs, so the banner renders
-    # identically in Ghostty Quick Terminal, tmux, and C/POSIX locales.
+    # Solid UTF-8 block art (`█`, `▀`, `▄` — rendered safely via `sanitize_curses_term`).
     HOME_ART: Tuple[str, ...] = (
-        " ####  #####  #   #  ####   #   #     ####   #####   ####  #   #",
-        "#        #    #   #  #   #  #   #     #   #  #      #      #  #",
-        " ###     #    #   #  #   #   # #      #   #  ####    ###   ###",
-        "    #    #    #   #  #   #    #       #   #  #          #  #  #",
-        "####     #     ###   ####     #       ####   #####  ####   #   #",
+        "███████╗████████╗██╗   ██╗██████╗ ██╗   ██╗    ██████╗ ███████╗███████╗██╗  ██╗",
+        "██╔════╝╚══██╔══╝██║   ██║██╔══██╗╚██╗ ██╔╝    ██╔══██╗██╔════╝██╔════╝██║ ██╔╝",
+        "███████╗   ██║   ██║   ██║██║  ██║ ╚████╔╝     ██║  ██║█████╗  ███████╗█████╔╝ ",
+        "╚════██║   ██║   ██║   ██║██║  ██║  ╚██╔╝      ██║  ██║██╔══╝  ╚════██║██╔═██╗ ",
+        "███████║   ██║   ╚██████╔╝██████╔╝   ██║       ██████╔╝███████╗███████║██║  ██╗",
+        "╚══════╝   ╚═╝    ╚═════╝ ╚═════╝    ╚═╝       ╚═════╝ ╚══════╝╚══════╝╚═╝  ╚═╝",
     )
     # Below this height (e.g. Ghostty Quick Terminal at 52%), skip the art and
     # tighten the header so all five actions + Top 3 courses stay visible.
@@ -2067,12 +2303,14 @@ class CourseTUI:
                                        ui.attr("accent", "base", bold=True))
                 y += len(art) + 1
             else:
-                self._safe_addnstr(y, 2, "STUDY DESK", max(1, w - 4),
+                self._safe_addnstr(y, 2, "◆ STUDY DESK ◆", max(1, w - 4),
                                    ui.attr("accent", "base", bold=True))
                 y += 2
-            self._safe_addnstr(y, 2, "study, without the tab hunt", max(1, w - 4),
+            sub_txt = "───  ✦ study, without the tab hunt ✦  ───"
+            sub_x = max(2, (w - len(sub_txt)) // 2) if w >= len(sub_txt) + 4 else 2
+            self._safe_addnstr(y, sub_x, ui.ellipsize(sub_txt, max(1, w - 4)), max(1, w - 4),
                                ui.attr("muted", "base"))
-            body_top = y + 1
+            body_top = y + 2
         list_h = max(1, h - 3 - body_top)
         # Keep the selected row visible in a short terminal.
         row_off = max(0, min(sel_row - list_h + 1, len(rows) - list_h))
@@ -2084,12 +2322,17 @@ class CourseTUI:
             entry = rows[idx]
             ry = body_top + row_i
             if entry["kind"] == "header":
-                self._safe_addnstr(ry, 2, f" {entry['label']}", max(1, w - 4),
+                hdr = f" ◈ {entry['label']}"
+                self._safe_addnstr(ry, 2, hdr, max(1, w - 4),
                                    ui.attr("accent", "base", bold=True))
+                rem_rule = max(0, w - len(hdr) - 5)
+                if rem_rule > 3:
+                    self._safe_addnstr(ry, 2 + len(hdr) + 1, "─" * rem_rule, rem_rule,
+                                       ui.attr("muted", "base"))
                 continue
             is_sel = idx == sel_row
             if entry["kind"] == "action":
-                label = f" [{entry['key']}] {entry['label']}"
+                label = f" ▸ [{entry['key']}] {entry['label']}"
             else:
                 label = f"   ★ {entry['label']}"
             if is_sel:
@@ -2151,6 +2394,186 @@ class CourseTUI:
         count = sum(1 for r in rows if r["kind"] in ("action", "course"))
         self.home_idx = max(0, min(max(0, count - 1), self.home_idx + delta))
 
+    # ------------------------------------------------- Due Soon & AI Planner
+    def _set_due_window(self, days: int) -> None:
+        if days not in (7, 14, 30):
+            return
+        self.course_idx = 0
+        self.due_days = days
+        self.due_limits = {}
+        self.item_idx = 0
+        self.item_scroll = 0
+        if self.show_planner:
+            self._ensure_study_plan(force=False)
+        self.status_msg = f"Due Soon window: next {days} days."
+
+    def _cycle_due_window(self) -> None:
+        windows = (7, 14, 30)
+        nxt = windows[(windows.index(self.due_days) + 1) % len(windows)] if self.due_days in windows else 14
+        self._set_due_window(nxt)
+
+    def _set_due_view(self, mode: str) -> None:
+        if mode not in ("separated", "timeline"):
+            return
+        self.course_idx = 0
+        self.due_view = mode
+        self.due_limits = {}
+        self.item_idx = 0
+        self.item_scroll = 0
+        self.status_msg = "Due Soon view: Timeline." if mode == "timeline" else "Due Soon view: Separated by Type."
+
+    def _toggle_due_view(self) -> None:
+        self._set_due_view("timeline" if self.due_view == "separated" else "separated")
+
+    def _collect_due_tasks(self, days_ahead: int) -> List[Dict[str, Any]]:
+        now_val = time.time()
+        cutoff = now_val + days_ahead * 86400
+        out: List[Dict[str, Any]] = []
+        for c in self.store.courses:
+            for k in ("exams", "assignments"):
+                for item in c.get(k, []):
+                    ep = item.get("due_epoch")
+                    if not item.get("completed") and ep and ep <= cutoff:
+                        out.append(dict(item))
+        out.sort(key=lambda it: (it.get("due_epoch") or 0, it.get("title", "")))
+        return out
+
+    @staticmethod
+    def _build_heuristic_plan(tasks: Sequence[Dict[str, Any]], days_ahead: int) -> str:
+        if not tasks:
+            return (
+                f"## No Deadlines in Next {days_ahead} Days\n\n"
+                "- You are all caught up for this window.\n"
+                "- Try `W` to widen the window to 14d or 30d, or review notes in a course."
+            )
+        now_val = time.time()
+
+        def _urgency(it: Dict[str, Any]) -> Tuple[int, float]:
+            ep = float(it.get("due_epoch") or 0)
+            if ep < now_val:
+                return (0, ep)
+            if it.get("kind") == "exam" and ep <= now_val + 5 * 86400:
+                return (1, ep)
+            return (2, ep)
+
+        ranked = sorted(tasks, key=_urgency)
+        lines: List[str] = ["## Tackle Next"]
+        for it in ranked[:3]:
+            badge, _sev = format_due_badge(it.get("due_epoch"), it.get("has_time", 0), False, now_val)
+            kind_lbl = "Quiz/Exam" if it.get("kind") == "exam" else "Assignment"
+            lines.append(f"- **{it.get('course', '')}**: {it.get('title', '')} ({kind_lbl} · {badge})")
+
+        # Flag clustered deadlines (>=2 on the same calendar day) and upcoming quizzes/exams.
+        by_day: Dict[str, List[Dict[str, Any]]] = {}
+        upcoming_exams: List[Dict[str, Any]] = []
+        for it in tasks:
+            ep = float(it.get("due_epoch") or 0)
+            day_key = datetime.date.fromtimestamp(ep).strftime("%a %b %d")
+            by_day.setdefault(day_key, []).append(it)
+            if it.get("kind") == "exam" and now_val <= ep <= now_val + 7 * 86400:
+                upcoming_exams.append(it)
+
+        warnings: List[str] = []
+        for day_key, items_on_day in by_day.items():
+            if len(items_on_day) >= 2:
+                courses_str = ", ".join(sorted({str(x.get("course") or "") for x in items_on_day}))
+                warnings.append(f"- **Cluster on {day_key}**: {len(items_on_day)} items due ({courses_str})")
+        for ex in upcoming_exams[:3]:
+            badge, _sev = format_due_badge(ex.get("due_epoch"), ex.get("has_time", 0), False, now_val)
+            warnings.append(f"- **Upcoming exam/quiz**: {ex.get('course', '')} — {ex.get('title', '')} ({badge})")
+        if warnings:
+            lines.extend(["", "## Watch Out For", *warnings])
+
+        lines.extend(["", f"## Suggested Study Order ({min(8, len(tasks))} of {len(tasks)})"])
+        for idx, it in enumerate(tasks[:8], 1):
+            badge, _sev = format_due_badge(it.get("due_epoch"), it.get("has_time", 0), False, now_val)
+            tag = "◆" if it.get("kind") == "exam" else "•"
+            lines.append(f"{idx}. {tag} [{it.get('course', '')}] {it.get('title', '')} ({badge})")
+        return "\n".join(lines)
+
+    def _ensure_study_plan(self, force: bool = False) -> None:
+        tasks = self._collect_due_tasks(self.due_days)
+        sig = "|".join(f"{t.get('course')}:{t.get('title')}:{t.get('due_epoch')}" for t in tasks)
+        plan_key = f"{self.due_days}:{sig}"
+        with self._planner_lock:
+            if not force and plan_key == self._planner_key and self._planner_text:
+                return
+            if not force and plan_key in self._planner_cache:
+                self._planner_key = plan_key
+                self._planner_text = self._planner_cache[plan_key]
+                self._planner_state = "ai"
+                return
+            self._planner_key = plan_key
+            self._planner_text = self._build_heuristic_plan(tasks, self.due_days)
+            self._planner_state = "heuristic"
+            self._planner_scroll = 0
+
+        if not tasks or ui.headless_enabled() or ui.no_probe_enabled():
+            return
+        va_bin = _find_exec(VAULT_ASK_CANDIDATES)
+        if not va_bin:
+            return
+        with self._planner_lock:
+            self._planner_state = "loading"
+
+        now_val = time.time()
+        summary_lines = []
+        for it in tasks[:25]:
+            badge, _sev = format_due_badge(it.get("due_epoch"), it.get("has_time", 0), False, now_val)
+            kind_lbl = "Quiz/Exam" if it.get("kind") == "exam" else "Assignment"
+            summary_lines.append(f"- [{it.get('course', '')}] {it.get('title', '')} ({kind_lbl}, {badge})")
+        prompt = (
+            f"Create a concise, actionable study plan in Markdown for the next {self.due_days} days "
+            f"based on these open tasks:\n" + "\n".join(summary_lines) + "\n\n"
+            "Use short sections: '## Tackle Next', '## Watch Out For', and '## Suggested Study Order'. "
+            "Highlight clustered deadlines and quizzes/exams to prep early. Be concise."
+        )
+        cmd = [
+            va_bin, "--once", "--no-embeddings",
+            "--vault-dir", self.store.vault_dir,
+            "--db-path", self.store.db_path,
+            prompt,
+        ]
+
+        def _worker() -> None:
+            try:
+                res = subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                    env=_gui_env(),
+                )
+                out = re.sub(r"\x1b\[[0-9;]*m", "", (res.stdout or "")).strip()
+                if res.returncode == 0 and out:
+                    with self._planner_lock:
+                        self._planner_cache[plan_key] = out
+                        if self._planner_key == plan_key:
+                            self._planner_text = out
+                            self._planner_state = "ai"
+                    return
+            except Exception:
+                pass
+            with self._planner_lock:
+                if self._planner_key == plan_key and self._planner_state == "loading":
+                    self._planner_state = "heuristic"
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _toggle_planner(self) -> None:
+        self.course_idx = 0
+        self.show_planner = not self.show_planner
+        if self.show_planner:
+            self.show_preview = True
+            self.zen = False
+            if self.pane == 0:
+                self.pane = 1
+            self._ensure_study_plan(force=False)
+            self.status_msg = "AI Study Planner shown (r:refresh · P:hide)."
+        else:
+            self.status_msg = "AI Study Planner hidden."
+
     def draw(self) -> None:
         if self.show_home:
             self.draw_home()
@@ -2168,8 +2591,9 @@ class CourseTUI:
         intent_title = read_active_intent_title()
 
         # Header (row 0)
-        scope = "★ Due Soon" if self._is_due_soon_active() else (course["name"] if course else "No Courses")
-        if course is None or self._is_due_soon_active():
+        due_active = self._is_due_soon_active()
+        scope = f"★ Due Soon ({self.due_days}d)" if due_active else (course["name"] if course else "No Courses")
+        if course is None or due_active:
             open_n = sum(c["open_count"] for c in self.store.courses)
         else:
             open_n = course["open_count"]
@@ -2205,19 +2629,20 @@ class CourseTUI:
             self.hits.add(1, px, 1, pw, "focus_pane", pane_id)
 
         if 0 in bounds:
-            _title(0, "panel", " Courses")
+            _title(0, "panel", " ◈ Courses")
         if 1 in bounds:
-            _title(1, "base", f" {self._breadcrumb()}")
+            _title(1, "base", f" ▸ {self._breadcrumb()}")
         if 2 in bounds:
-            _title(2, "base", " Preview")
+            _title(2, "base", " ✦ AI Study Planner" if (due_active and self.show_planner) else " ◈ Preview")
 
         if 2 in bounds:
-            toggle = " [p] Hide "
+            toggle = " [P] Hide " if (due_active and self.show_planner) else " [p] Hide "
+            toggle_act = "toggle_planner" if (due_active and self.show_planner) else "toggle_preview"
             px, pw = bounds[2]
             if pw > len(toggle) + 3:
                 bx = px + pw - len(toggle)
                 self._safe_addnstr(1, bx, toggle, len(toggle), ui.attr("muted", "base"))
-                self.hits.add(1, bx, 1, len(toggle), "toggle_preview", None)
+                self.hits.add(1, bx, 1, len(toggle), toggle_act, None)
         elif 1 in bounds:
             toggle = " [p] Preview ▸ "
             px, pw = bounds[1]
@@ -2282,32 +2707,95 @@ class CourseTUI:
                         self._safe_addnstr(ry, cx, cnt, len(cnt), ui.attr("muted", "panel"))
             self.hits.add(ry, 0, 1, left_w, "select_sidebar", idx)
 
+        # Due Soon interactive control bar at top of middle pane
+        items_top = list_top
+        items_h = list_h
+        if 1 in bounds and due_active and list_h > 2:
+            bar_y = list_top
+            items_top = list_top + 1
+            items_h = max(1, list_h - 1)
+            cx = x0 + 1
+            rem_w = max(0, mid_w - 2)
+            chips: List[Tuple[str, bool, str, Any, str]] = [
+                (f"[{d}d]", self.due_days == d, "due_window", d, "accent")
+                for d in (7, 14, 30)
+            ]
+            chips.append((" │ ", False, "", None, "muted"))
+            chips.append(("[By Type]", self.due_view == "separated", "due_view", "separated", "accent"))
+            chips.append(("[Timeline]", self.due_view == "timeline", "due_view", "timeline", "accent"))
+            chips.append((" │ ", False, "", None, "muted"))
+            chips.append(("[P] ✦ Planner", self.show_planner, "toggle_planner", None, "success"))
+            for text_c, active, hit_act, payload, role in chips:
+                if rem_w <= 0:
+                    break
+                seg = text_c[:rem_w]
+                if active:
+                    c_attr = ui.special("tab_active", bold=True)
+                elif hit_act:
+                    c_attr = ui.attr(role, "base", bold=(role == "success"))
+                else:
+                    c_attr = ui.attr("muted", "base")
+                self._safe_addnstr(bar_y, cx, seg, len(seg), c_attr)
+                if hit_act:
+                    self.hits.add(bar_y, cx, 1, len(seg), hit_act, payload)
+                cx += len(seg)
+                rem_w -= len(seg)
+                if hit_act and rem_w > 0:
+                    cx += 1
+                    rem_w -= 1
+
         # Middle pane
         m_rows = self._middle_rows()
         if m_rows:
             self.item_idx = max(0, min(self.item_idx, len(m_rows) - 1))
             if self.item_idx < self.item_scroll:
                 self.item_scroll = self.item_idx
-            elif self.item_idx >= self.item_scroll + list_h:
-                self.item_scroll = self.item_idx - list_h + 1
+            elif self.item_idx >= self.item_scroll + items_h:
+                self.item_scroll = self.item_idx - items_h + 1
         now_ts = time.time()
-        for row_i in range(list_h):
+        sec_icons = {
+            "docs": "◈", "assignments": "⚑", "exams": "◆", "other": "•",
+            "notes": "✎", "transcripts": "≡", "ai_chats": "✦",
+            "due_overdue": "▲", "due_assignments": "⚑", "due_exams": "◆",
+            "due_other": "•",
+        }
+        for row_i in range(items_h):
             idx = self.item_scroll + row_i
             if idx >= len(m_rows):
                 break
             entry = m_rows[idx]
-            y = list_top + row_i
+            y = items_top + row_i
             kind = entry["kind"]
             is_sel = idx == self.item_idx
             if kind == "spacer":
                 continue
             if kind == "section_toggle":
                 marker = "▾" if entry.get("open") else "▸"
+                s_icon = sec_icons.get(entry.get("section", ""), "")
+                icon_part = f"{s_icon} " if s_icon else ""
                 cnt = f" · {entry.get('count', 0)}"
-                lbl = f" {marker} {entry.get('label', '')}{cnt}"
+                lbl = f" {marker} {icon_part}{entry.get('label', '')}{cnt}"
                 if is_sel:
                     a = ui.special("sel_focus", bold=True) if self.pane == 1 else ui.special("sel_idle", bold=True)
                     self._safe_addnstr(y, x0, lbl.ljust(mid_w), mid_w, a)
+                else:
+                    sec_name = entry.get("section")
+                    sec_role = "danger" if sec_name == "due_overdue" else (
+                        "warn" if sec_name in ("due_exams", "exams") else "accent"
+                    )
+                    head_txt = ui.ellipsize(lbl, mid_w)
+                    self._safe_addnstr(y, x0, head_txt, len(head_txt), ui.attr(sec_role, "base", bold=True))
+                    rem_r = mid_w - len(head_txt) - 2
+                    if rem_r > 2:
+                        self._safe_addnstr(y, x0 + len(head_txt) + 1, "─" * rem_r, rem_r,
+                                           ui.attr("muted", "base"))
+                self.hits.add(y, x0, 1, mid_w, "select_middle", idx)
+                continue
+            if kind == "load_more":
+                lbl = f"   ▸ {entry.get('label', 'Show more')}"
+                if is_sel:
+                    a = ui.special("sel_focus", bold=True) if self.pane == 1 else ui.special("sel_idle", bold=True)
+                    self._safe_addnstr(y, x0, ui.ellipsize(lbl, mid_w).ljust(mid_w), mid_w, a)
                 else:
                     self._safe_addnstr(y, x0, ui.ellipsize(lbl, mid_w), mid_w,
                                        ui.attr("accent", "base", bold=True))
@@ -2315,7 +2803,12 @@ class CourseTUI:
                 continue
             if kind == "header":
                 lbl = f" {entry['label']}"
-                self._safe_addnstr(y, x0, lbl, min(mid_w, len(lbl)), ui.attr("accent", "base", bold=True))
+                self._safe_addnstr(y, x0, ui.ellipsize(lbl, mid_w), mid_w,
+                                   ui.attr("accent", "base", bold=True))
+                rem_r = mid_w - len(lbl) - 2
+                if rem_r > 2:
+                    self._safe_addnstr(y, x0 + len(lbl) + 1, "─" * rem_r, rem_r,
+                                       ui.attr("muted", "base"))
                 continue
             if kind == "section_empty":
                 lbl = f"   {entry['label']} · none"
@@ -2358,24 +2851,40 @@ class CourseTUI:
                 continue
 
             if kind in ("assignment", "exam"):
-                mark = "[x]" if entry["completed"] else "[ ]"
-                star = "★ " if (read_active_intent_id() and entry.get("task_id") == read_active_intent_id()) else ""
-                ctag = f"[{entry['course']}] " if entry.get("show_course_tag") and entry.get("course") else ""
                 badge, sev = format_due_badge(entry.get("due_epoch"), entry.get("has_time", 0),
                                               entry["completed"], now_ts)
                 badge_str = f" {badge}" if badge else ""
-                avail = max(6, mid_w - len(badge_str) - len(mark) - len(star) - len(ctag) - 2)
-                title = entry["title"]
-                if len(title) > avail:
-                    title = title[: avail - 1] + "…"
-                line_txt = f" {mark} {star}{ctag}{title}"
+                if entry.get("timeline_row"):
+                    ep = float(entry.get("due_epoch") or now_ts)
+                    date_tag = datetime.date.fromtimestamp(ep).strftime("%b %d")
+                    t_icon = "◆" if kind == "exam" else "•"
+                    ctag = f"[{entry['course']}] " if entry.get("course") else ""
+                    prefix = f" ├ {date_tag} {t_icon} "
+                    avail = max(6, mid_w - len(badge_str) - len(prefix) - len(ctag) - 1)
+                    title = entry["title"]
+                    if len(title) > avail:
+                        title = title[: avail - 1] + "…"
+                    line_txt = f"{prefix}{ctag}{title}"
+                else:
+                    mark = "[x]" if entry["completed"] else "[ ]"
+                    star = "★ " if (read_active_intent_id() and entry.get("task_id") == read_active_intent_id()) else ""
+                    qmark = "◆ " if (kind == "exam" and not entry["completed"]) else ""
+                    ctag = f"[{entry['course']}] " if entry.get("show_course_tag") and entry.get("course") else ""
+                    avail = max(6, mid_w - len(badge_str) - len(mark) - len(star) - len(qmark) - len(ctag) - 2)
+                    title = entry["title"]
+                    if len(title) > avail:
+                        title = title[: avail - 1] + "…"
+                    line_txt = f" {mark} {star}{qmark}{ctag}{title}"
                 pad_mid = mid_w - len(badge_str)
                 if is_sel:
                     a = ui.special("sel_focus", bold=True) if self.pane == 1 else ui.special("sel_idle", bold=True)
                     self._safe_addnstr(y, x0, (line_txt.ljust(max(0, pad_mid)) + badge_str)[:mid_w], mid_w, a)
                 else:
                     base_a = ui.attr("muted", "base") if entry["completed"] else (
-                        ui.attr("warn", "base", bold=True) if star else ui.attr("text", "base"))
+                        ui.attr("warn", "base", bold=True) if (
+                            (not entry.get("timeline_row") and read_active_intent_id() and entry.get("task_id") == read_active_intent_id())
+                            or kind == "exam"
+                        ) else ui.attr("text", "base"))
                     self._safe_addnstr(y, x0, line_txt.ljust(max(0, pad_mid)), max(0, pad_mid), base_a)
                     if badge_str:
                         b_attr = {
@@ -2421,39 +2930,72 @@ class CourseTUI:
 
         if not m_rows:
             empty_txt = " (no matching items)" if self.search_query else " (empty course)"
-            self._safe_addnstr(list_top, x0 + 1, empty_txt, mid_w - 1, ui.attr("muted", "base"))
+            self._safe_addnstr(items_top, x0 + 1, empty_txt, mid_w - 1, ui.attr("muted", "base"))
 
-        # Right pane: virtual green AI-summary banner above the rendered preview.
+        # Right pane: AI Study Planner (Due Soon) OR virtual AI-summary banner + Markdown preview.
         self._current_preview_urls = []
         if 2 in bounds:
-            item = self._selected_middle_item()
-            preview_key = (item.get("path") if item else None, self.item_idx)
-            if preview_key != self._preview_item_key:
-                self._preview_item_key = preview_key
-                self.summary_expanded = False
-            sum_path, summary_body = self._item_summary(item)
-            banner_h = 0
-            if sum_path and summary_body:
-                max_banner = max(3, list_h - 3) if list_h > 6 else list_h
-                banner_h = ui.render_summary_banner(
-                    self.stdscr, list_top, bounds[2][0] + 1, max(8, right_w - 2),
-                    max_banner, summary_body, expanded=self.summary_expanded,
+            if due_active and self.show_planner:
+                self._ensure_study_plan(force=False)
+                px = bounds[2][0] + 1
+                pw = max(12, right_w - 2)
+                ui.draw_box(
+                    self.stdscr, list_top, px, list_h, pw,
+                    title=f"✦ Study Plan · {self.due_days}d",
+                    surface="callout", border_role="success",
                 )
-                if banner_h:
-                    self.hits.add(list_top, bounds[2][0] + 1, banner_h,
-                                  max(8, right_w - 2), "open_summary", None)
-            md_txt, urls = build_preview_markdown(item)
-            self._current_preview_urls = urls
-            md_h = max(1, list_h - banner_h)
-            info = ui.render_markdown_lines(
-                self.stdscr, md_txt,
-                y=list_top + banner_h, x=bounds[2][0] + 1, h=md_h, w=max(8, right_w - 2),
-                scroll=self.preview_scroll, surface="base",
-            )
-            max_scroll = max(0, info["total_lines"] - md_h)
-            self.preview_scroll = max(0, min(self.preview_scroll, max_scroll))
-            for by, bx, bh, bw in info.get("canvas_badge_rects", []):
-                self.hits.add(by, bx, bh, bw, "open_canvas", None)
+                with self._planner_lock:
+                    p_state = self._planner_state
+                    p_text = self._planner_text
+                badge_lbl = {
+                    "ai": "AI plan",
+                    "loading": "generating AI plan…",
+                    "heuristic": "instant plan",
+                }.get(p_state, "plan")
+                if list_h >= 4:
+                    inner_h = max(1, list_h - 3)
+                    info = ui.render_markdown_lines(
+                        self.stdscr, p_text,
+                        y=list_top + 1, x=px + 2, h=inner_h, w=max(8, pw - 4),
+                        scroll=self._planner_scroll, surface="callout",
+                    )
+                    max_ps = max(0, info["total_lines"] - inner_h)
+                    self._planner_scroll = max(0, min(self._planner_scroll, max_ps))
+                    foot_txt = f" {badge_lbl} · r:refresh · P:hide "
+                    ui.safe_addnstr(
+                        self.stdscr, list_top + list_h - 2, px + 2,
+                        ui.ellipsize(foot_txt, max(4, pw - 4)), max(4, pw - 4),
+                        ui.attr("muted", "callout"),
+                    )
+            else:
+                item = self._selected_middle_item()
+                preview_key = (item.get("path") if item else None, self.item_idx)
+                if preview_key != self._preview_item_key:
+                    self._preview_item_key = preview_key
+                    self.summary_expanded = False
+                sum_path, summary_body = self._item_summary(item)
+                banner_h = 0
+                if sum_path and summary_body:
+                    max_banner = max(3, list_h - 3) if list_h > 6 else list_h
+                    banner_h = ui.render_summary_banner(
+                        self.stdscr, list_top, bounds[2][0] + 1, max(8, right_w - 2),
+                        max_banner, summary_body, expanded=self.summary_expanded,
+                    )
+                    if banner_h:
+                        self.hits.add(list_top, bounds[2][0] + 1, banner_h,
+                                      max(8, right_w - 2), "open_summary", None)
+                md_txt, urls = build_preview_markdown(item)
+                self._current_preview_urls = urls
+                md_h = max(1, list_h - banner_h)
+                info = ui.render_markdown_lines(
+                    self.stdscr, md_txt,
+                    y=list_top + banner_h, x=bounds[2][0] + 1, h=md_h, w=max(8, right_w - 2),
+                    scroll=self.preview_scroll, surface="base",
+                )
+                max_scroll = max(0, info["total_lines"] - md_h)
+                self.preview_scroll = max(0, min(self.preview_scroll, max_scroll))
+                for by, bx, bh, bw in info.get("canvas_badge_rects", []):
+                    self.hits.add(by, bx, bh, bw, "open_canvas", None)
 
         # Bottom bars
         ui.draw_bottom_bars(self.stdscr, self._hint_items(), self._status_text(),
@@ -2515,6 +3057,9 @@ class CourseTUI:
             self.store.reload()
             self.course_idx = 0
             self._reset_course_state()
+        self.class_preview_limit = int(self.ui_prefs.get("class_preview_limit") or ui.DEFAULT_CLASS_PREVIEW_LIMIT)
+        self.class_page_size = int(self.ui_prefs.get("class_page_size") or ui.DEFAULT_CLASS_PAGE_SIZE)
+        self.due_preview_limit = int(self.ui_prefs.get("due_preview_limit") or ui.DEFAULT_DUE_PREVIEW_LIMIT)
         self._apply_os_hooks()
         ui.save_ui_prefs(self.ui_prefs)
         ui.sync_config_env(state, CONFIG_ENV_PATH)
@@ -2722,11 +3267,15 @@ class CourseTUI:
         for c_i, co in enumerate(self.store.courses):
             if course_hint_idx is not None and c_i != course_hint_idx:
                 continue
-            for sec, key in (("assignments", "exams"), ("assignments", "assignments"),
+            for sec, key in (("exams", "exams"), ("assignments", "assignments"),
                              ("docs", "docs"), ("notes", "notes"),
                              ("transcripts", "transcripts"), ("ai_chats", "ai_chats")):
                 for it in co.get(key, []):
                     if it.get("path") and os.path.abspath(it["path"]) == abs_t:
+                        target_sec = (
+                            "other" if (sec == "assignments" and it.get("category") == "other")
+                            else sec
+                        )
                         self.course_idx = c_i + 1
                         self._reset_course_state()
                         self.search_query = ""
@@ -2735,7 +3284,7 @@ class CourseTUI:
                             parts = sub.split("/")
                             for i in range(1, len(parts) + 1):
                                 self.folder_state["/".join(parts[:i])] = True
-                        self.expanded[sec] = True
+                        self.expanded[target_sec] = True
                         rows = self._middle_rows()
                         for idx, r in enumerate(rows):
                             if r.get("path") and os.path.abspath(r["path"]) == abs_t:
@@ -3022,7 +3571,7 @@ class CourseTUI:
                     last_size = (h, w)
                 box_h = ui.draw_sheet_geometry(h, max(12, int(h * 0.58)), min_h=10)
                 y0 = ui.sheet_origin(h, box_h)
-                list_rows = max(3, box_h - 5)
+                list_rows = max(3, box_h - 6)
                 list_w = max(24, min(max(24, w - 26), int((w - 3) * 0.46)))
                 div_x = 1 + list_w
                 prev_w = max(10, w - div_x - 2)
@@ -3031,19 +3580,15 @@ class CourseTUI:
                 elif sel >= scroll + list_rows:
                     scroll = sel - list_rows + 1
 
-                mode_lbl = "Find Files" if cur_mode == "files" else "Live Grep"
+                mode_lbl = "◈ Find Files" if cur_mode == "files" else "✦ Live Grep"
                 ui.draw_sheet(
                     self.stdscr, y0, box_h,
                     f"Telescope · {mode_lbl}", surface="overlay",
                 )
 
-                # Prompt row: the `>` marker, the real text field, and the search
-                # scope belong to one control. The terminal cursor is the caret
-                # (no fake block glyph), and the scope chip is right-aligned so
-                # it can never look like leftover query text.
                 prefix = " > "
                 field = prefix + query
-                ui.safe_addnstr(self.stdscr, y0 + 1, 0, " " * max(0, w - 1), max(0, w - 1),
+                ui.safe_addnstr(self.stdscr, y0 + 1, 1, " " * max(0, w - 2), max(0, w - 2),
                                 ui.attr("text", "overlay"))
                 ui.safe_addnstr(self.stdscr, y0 + 1, 1, ui.ellipsize(field, max(4, w - 4)),
                                 max(4, w - 4), ui.attr("accent", "overlay", bold=True))
@@ -3051,11 +3596,11 @@ class CourseTUI:
                     ui.safe_addnstr(self.stdscr, y0 + 1, 1 + len(prefix),
                                     "type to search…", max(4, list_w - len(prefix)),
                                     ui.attr("muted", "overlay"))
-                chip = f" · {scope_labels[cur_scope]} "
+                chip = f" [{scope_labels[cur_scope]}] "
                 chip_x = max(1 + len(field) + 2, w - len(chip) - 1)
                 if chip_x + len(chip) < w:
                     ui.safe_addnstr(self.stdscr, y0 + 1, chip_x, chip, len(chip),
-                                    ui.attr("muted", "overlay"))
+                                    ui.attr("badge", "overlay", bold=True))
 
                 # Split rule: list | preview.
                 rule = "├" + "─" * list_w + "┬" + "─" * prev_w + "┤"
@@ -3111,6 +3656,10 @@ class CourseTUI:
                                     ui.attr("muted", "overlay"))
 
                 count_lbl = f"{len(results)}{' · ' + note if note else ''}"
+                if box_h >= 6:
+                    foot_rule = "├" + "─" * list_w + "┴" + "─" * prev_w + "┤"
+                    ui.safe_addnstr(self.stdscr, y0 + box_h - 3, 0, foot_rule[:w], w,
+                                    ui.attr("muted", "overlay"))
                 footer = ("Enter:Open   ^O:Here   ^V:Float   "
                           "Tab:Scope   ^G:Files/Grep   Esc:Close")
                 ui.sheet_footer(self.stdscr, y0, box_h, footer, right=count_lbl)
@@ -4156,6 +4705,12 @@ class CourseTUI:
             self._set_study_intention()
         elif action_id == "toggle_done":
             self._toggle_done()
+        elif action_id == "due_window":
+            self._cycle_due_window()
+        elif action_id == "due_view":
+            self._toggle_due_view()
+        elif action_id == "toggle_planner":
+            self._toggle_planner()
 
     def _activate_middle_item(self) -> None:
         item = self._selected_middle_item()
@@ -4168,8 +4723,21 @@ class CourseTUI:
             return
         if kind in ("section_toggle", "toggle_section"):
             sec = item["section"]
-            self.expanded[sec] = not bool(item.get("open", self.expanded.get(sec, True)))
+            if self._is_due_soon_active():
+                self.due_expanded[sec] = not bool(item.get("open", self.due_expanded.get(sec, True)))
+            else:
+                self.expanded[sec] = not bool(item.get("open", self.expanded.get(sec, True)))
             self.item_scroll = max(0, min(self.item_scroll, len(self._middle_rows()) - 1))
+            return
+        if kind == "load_more":
+            sec = item["section"]
+            cur_shown = int(item.get("shown") or 0)
+            step = max(1, int(item.get("next_step") or self.class_page_size))
+            next_limit = step if cur_shown < step else cur_shown + step
+            if self._is_due_soon_active():
+                self.due_limits[sec] = next_limit
+            else:
+                self.section_limits[sec] = next_limit
             return
         if kind == "action_import_syllabus":
             self._import_syllabus_prompt()
@@ -4227,7 +4795,10 @@ class CourseTUI:
             elif target_pane == 1:
                 self._move_middle(delta)
             elif target_pane == 2 and self.show_preview:
-                self.preview_scroll = max(0, self.preview_scroll + delta * 3)
+                if self._is_due_soon_active() and self.show_planner:
+                    self._planner_scroll = max(0, self._planner_scroll + delta * 3)
+                else:
+                    self.preview_scroll = max(0, self.preview_scroll + delta * 3)
             return
 
         if not ui.is_left_click(bstate):
@@ -4243,6 +4814,12 @@ class CourseTUI:
             self.pane = p
         elif action == "toggle_preview":
             self._toggle_preview()
+        elif action == "due_window":
+            self._set_due_window(int(payload))
+        elif action == "due_view":
+            self._set_due_view(str(payload))
+        elif action == "toggle_planner":
+            self._toggle_planner()
         elif action == "open_canvas":
             self._open_canvas_url()
         elif action == "open_summary":
@@ -4278,7 +4855,7 @@ class CourseTUI:
                 self.item_idx = idx
                 self.preview_scroll = 0
                 kind = m_rows[idx].get("kind")
-                if kind in ("action_import_syllabus", "action_move_item") or ui.is_double_click(bstate):
+                if kind in ("action_import_syllabus", "action_move_item", "load_more") or ui.is_double_click(bstate):
                     self._activate_middle_item()
 
     def run(self) -> None:
@@ -4416,6 +4993,19 @@ class CourseTUI:
                     self.pane = 0
                     self.status_msg = "Home"
                     continue
+                if ch == "W":
+                    self._cycle_due_window()
+                    continue
+                if ch == "V":
+                    self._toggle_due_view()
+                    continue
+                if ch == "P":
+                    self._toggle_planner()
+                    continue
+                if ch == "r" and self._is_due_soon_active() and self.show_planner:
+                    self._ensure_study_plan(force=True)
+                    self.status_msg = "Refreshing AI Study Plan…"
+                    continue
 
                 # Direct pane focus (1/2/3) plus pane visibility toggles
                 if ch in ("1", "2", "3"):
@@ -4463,25 +5053,37 @@ class CourseTUI:
                         else:
                             self._move_middle(ui.nav_delta(nav, half=5, page=max(5, h - 4)))
                     else:
+                        planner_active = self._is_due_soon_active() and self.show_planner
+                        cur_scroll = self._planner_scroll if planner_active else self.preview_scroll
                         if nav == "top":
-                            self.preview_scroll = 0
+                            cur_scroll = 0
                         elif nav == "bottom":
-                            self.preview_scroll = 999999
+                            cur_scroll = 999999
                         elif nav in ("half_up", "half_down"):
-                            self.preview_scroll = max(0, self.preview_scroll + (-8 if nav == "half_up" else 8))
+                            cur_scroll = max(0, cur_scroll + (-8 if nav == "half_up" else 8))
                         elif nav in ("page_up", "page_down"):
                             step = max(4, h - 5)
-                            self.preview_scroll = max(0, self.preview_scroll + (-step if nav == "page_up" else step))
+                            cur_scroll = max(0, cur_scroll + (-step if nav == "page_up" else step))
                         else:
-                            self.preview_scroll = max(0, self.preview_scroll + (-1 if nav == "up" else 1))
+                            cur_scroll = max(0, cur_scroll + (-1 if nav == "up" else 1))
+                        if planner_active:
+                            self._planner_scroll = cur_scroll
+                        else:
+                            self.preview_scroll = cur_scroll
                     continue
 
                 # Preview scroll from any pane (kept from the old keymap)
                 if ch == "J":
-                    self.preview_scroll += 3
+                    if self._is_due_soon_active() and self.show_planner:
+                        self._planner_scroll += 3
+                    else:
+                        self.preview_scroll += 3
                     continue
                 if ch == "K":
-                    self.preview_scroll = max(0, self.preview_scroll - 3)
+                    if self._is_due_soon_active() and self.show_planner:
+                        self._planner_scroll = max(0, self._planner_scroll - 3)
+                    else:
+                        self.preview_scroll = max(0, self.preview_scroll - 3)
                     continue
 
                 # Actions
@@ -4608,6 +5210,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if not sys.stdin.isatty() or not os.isatty(0):
         return 0
+
+    ui.sanitize_curses_term()
 
     def _run(stdscr: Any) -> None:
         tui = CourseTUI(stdscr, vault_dir, db_path)

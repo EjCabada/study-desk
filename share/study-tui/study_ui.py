@@ -32,6 +32,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import textwrap
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 import urllib.parse
@@ -69,6 +70,13 @@ OS_HOOK_LABELS: Dict[str, str] = {
     "reminders": "Apple Reminders Bridge",
     "windowing": "Ghostty / AeroSpace Windowing",
 }
+DEFAULT_CLASS_PREVIEW_LIMIT = 5
+CLASS_PREVIEW_CHOICES: Tuple[int, ...] = (3, 5, 8, 10)
+DEFAULT_CLASS_PAGE_SIZE = 10
+CLASS_PAGE_CHOICES: Tuple[int, ...] = (5, 10, 15, 20)
+DEFAULT_DUE_PREVIEW_LIMIT = 15
+DUE_PREVIEW_CHOICES: Tuple[int, ...] = (5, 10, 15, 20, 30)
+
 PATH_PREFS: Tuple[str, ...] = ("vault_dir", "todos_db")
 SETTINGS_FIELDS: Tuple[Tuple[str, str, str], ...] = (
     ("vault_dir", "Vault Directory (Classes/)", "path"),
@@ -78,6 +86,9 @@ SETTINGS_FIELDS: Tuple[Tuple[str, str, str], ...] = (
     ("sketchybar", OS_HOOK_LABELS["sketchybar"], "toggle"),
     ("reminders", OS_HOOK_LABELS["reminders"], "toggle"),
     ("windowing", OS_HOOK_LABELS["windowing"], "toggle"),
+    ("class_preview_limit", "Class Section Preview", "int_choice"),
+    ("class_page_size", "Load-More Step Size", "int_choice"),
+    ("due_preview_limit", "Due Soon Initial Limit", "int_choice"),
 )
 # Env keys written back to config.env when the Settings sheet changes a value.
 CONFIG_ENV_KEYS: Dict[str, str] = {
@@ -129,25 +140,41 @@ THEME_NAMES: Tuple[str, ...] = (
     "terminal",
     "catppuccin-mocha",
     "tokyo-night",
+    "tokyo-night-expressive",
     "gruvbox-dark",
+    "gruvbox-hard",
     "nord",
     "rose-pine",
+    "dark-borland",
+    "hacker-green",
+    "monochrome-dark",
+    "monochrome-light",
+    "omarchy-royal",
+    "omarchy-cyber",
 )
 
 THEME_LABELS: Dict[str, str] = {
     "terminal": "Ghostty / Terminal Native",
     "catppuccin-mocha": "Catppuccin Mocha",
     "tokyo-night": "Tokyo Night",
+    "tokyo-night-expressive": "Expressive Tokyo Night",
     "gruvbox-dark": "Gruvbox Dark",
+    "gruvbox-hard": "Gruvbox High Contrast",
     "nord": "Nord",
     "rose-pine": "Rose Pine",
+    "dark-borland": "Dark Borland",
+    "hacker-green": "Hacker Green",
+    "monochrome-dark": "Monochrome Dark",
+    "monochrome-light": "Monochrome Light",
+    "omarchy-royal": "Omarchy Purple & Gold",
+    "omarchy-cyber": "Omarchy Emerald & Cyan",
 }
 
 # ==============================================================================
 # SEMANTIC STYLE SYSTEM (roles x surfaces)
 # ==============================================================================
 ROLES: Tuple[str, ...] = ("text", "muted", "accent", "success", "warn", "danger", "badge")
-SURFACES: Tuple[str, ...] = ("base", "panel", "overlay", "chrome")
+SURFACES: Tuple[str, ...] = ("base", "panel", "overlay", "chrome", "callout")
 SPECIALS: Tuple[str, ...] = (
     "header",
     "header_accent",
@@ -183,48 +210,112 @@ THEME_SPECS: Dict[str, Dict[str, Any]] = {
             "danger": curses.COLOR_RED, "badge": curses.COLOR_MAGENTA,
             "dark": curses.COLOR_BLACK,
         },
-        "bg": {"base": -1, "panel": -1, "overlay": -1, "chrome": -1, "chrome_hi": -1,
-               "sel_idle": 236},
+        "bg": {"base": -1, "panel": 235, "overlay": 238, "chrome": 234, "chrome_hi": 236,
+               "callout": 22, "sel_idle": 237},
     },
     "catppuccin-mocha": {
         "fg": {
             "text": 254, "bright": 255, "muted": 245, "accent": 117,
             "success": 114, "warn": 222, "danger": 210, "badge": 183, "dark": 232,
         },
-        "bg": {"base": -1, "panel": 235, "overlay": 238, "chrome": 233, "chrome_hi": 236,
-               "sel_idle": 240},
+        "bg": {"base": -1, "panel": 236, "overlay": 239, "chrome": 233, "chrome_hi": 237,
+               "callout": 23, "sel_idle": 241},
     },
     "tokyo-night": {
         "fg": {
             "text": 252, "bright": 255, "muted": 244, "accent": 75,
             "success": 115, "warn": 221, "danger": 204, "badge": 141, "dark": 232,
         },
-        "bg": {"base": -1, "panel": 235, "overlay": 238, "chrome": 233, "chrome_hi": 236,
-               "sel_idle": 240},
+        "bg": {"base": -1, "panel": 236, "overlay": 239, "chrome": 233, "chrome_hi": 237,
+               "callout": 23, "sel_idle": 241},
     },
     "gruvbox-dark": {
         "fg": {
             "text": 223, "bright": 229, "muted": 245, "accent": 109,
             "success": 142, "warn": 214, "danger": 167, "badge": 175, "dark": 235,
         },
-        "bg": {"base": -1, "panel": 236, "overlay": 238, "chrome": 233, "chrome_hi": 237,
-               "sel_idle": 240},
+        "bg": {"base": -1, "panel": 237, "overlay": 240, "chrome": 234, "chrome_hi": 238,
+               "callout": 22, "sel_idle": 241},
     },
     "nord": {
         "fg": {
             "text": 253, "bright": 255, "muted": 245, "accent": 110,
             "success": 108, "warn": 222, "danger": 174, "badge": 139, "dark": 234,
         },
-        "bg": {"base": -1, "panel": 236, "overlay": 238, "chrome": 234, "chrome_hi": 237,
-               "sel_idle": 240},
+        "bg": {"base": -1, "panel": 237, "overlay": 240, "chrome": 234, "chrome_hi": 238,
+               "callout": 23, "sel_idle": 241},
     },
     "rose-pine": {
         "fg": {
             "text": 253, "bright": 255, "muted": 245, "accent": 152,
             "success": 109, "warn": 222, "danger": 211, "badge": 183, "dark": 234,
         },
-        "bg": {"base": -1, "panel": 235, "overlay": 238, "chrome": 233, "chrome_hi": 237,
-               "sel_idle": 239},
+        "bg": {"base": -1, "panel": 236, "overlay": 239, "chrome": 233, "chrome_hi": 237,
+               "callout": 23, "sel_idle": 240},
+    },
+    "dark-borland": {
+        "fg": {
+            "text": 255, "bright": 255, "muted": 146, "accent": 226,
+            "success": 82, "warn": 226, "danger": 196, "badge": 51, "dark": 17,
+        },
+        "bg": {"base": -1, "panel": 17, "overlay": 18, "chrome": 17, "chrome_hi": 19,
+               "callout": 18, "sel_idle": 20},
+    },
+    "hacker-green": {
+        "fg": {
+            "text": 157, "bright": 194, "muted": 65, "accent": 46,
+            "success": 82, "warn": 190, "danger": 203, "badge": 48, "dark": 232,
+        },
+        "bg": {"base": -1, "panel": 233, "overlay": 22, "chrome": 232, "chrome_hi": 234,
+               "callout": 22, "sel_idle": 28},
+    },
+    "monochrome-dark": {
+        "fg": {
+            "text": 254, "bright": 255, "muted": 245, "accent": 255,
+            "success": 252, "warn": 248, "danger": 253, "badge": 250, "dark": 232,
+        },
+        "bg": {"base": -1, "panel": 234, "overlay": 236, "chrome": 233, "chrome_hi": 235,
+               "callout": 237, "sel_idle": 238},
+    },
+    "monochrome-light": {
+        "fg": {
+            "text": 233, "bright": 232, "muted": 242, "accent": 232,
+            "success": 235, "warn": 237, "danger": 232, "badge": 239, "dark": 255,
+        },
+        "bg": {"base": -1, "panel": 254, "overlay": 252, "chrome": 253, "chrome_hi": 251,
+               "callout": 252, "sel_idle": 250},
+    },
+    "gruvbox-hard": {
+        "fg": {
+            "text": 223, "bright": 229, "muted": 245, "accent": 208,
+            "success": 108, "warn": 214, "danger": 167, "badge": 175, "dark": 234,
+        },
+        "bg": {"base": -1, "panel": 236, "overlay": 239, "chrome": 234, "chrome_hi": 237,
+               "callout": 22, "sel_idle": 240},
+    },
+    "tokyo-night-expressive": {
+        "fg": {
+            "text": 253, "bright": 255, "muted": 103, "accent": 141,
+            "success": 79, "warn": 221, "danger": 198, "badge": 81, "dark": 232,
+        },
+        "bg": {"base": -1, "panel": 235, "overlay": 238, "chrome": 233, "chrome_hi": 236,
+               "callout": 53, "sel_idle": 54},
+    },
+    "omarchy-royal": {
+        "fg": {
+            "text": 254, "bright": 255, "muted": 140, "accent": 135,
+            "success": 84, "warn": 220, "danger": 203, "badge": 220, "dark": 232,
+        },
+        "bg": {"base": -1, "panel": 235, "overlay": 53, "chrome": 233, "chrome_hi": 54,
+               "callout": 54, "sel_idle": 55},
+    },
+    "omarchy-cyber": {
+        "fg": {
+            "text": 254, "bright": 255, "muted": 73, "accent": 42,
+            "success": 85, "warn": 220, "danger": 204, "badge": 44, "dark": 232,
+        },
+        "bg": {"base": -1, "panel": 23, "overlay": 24, "chrome": 233, "chrome_hi": 23,
+               "callout": 23, "sel_idle": 30},
     },
 }
 
@@ -236,7 +327,7 @@ _FALLBACK_8: Dict[str, Any] = {
         "badge": curses.COLOR_MAGENTA, "dark": curses.COLOR_BLACK,
     },
     "bg": {"base": -1, "panel": -1, "overlay": -1, "chrome": -1, "chrome_hi": -1,
-           "sel_idle": curses.COLOR_BLUE},
+           "callout": -1, "sel_idle": curses.COLOR_BLUE},
 }
 
 # Legacy CP_* aliases (call sites may keep using them; they resolve to the
@@ -321,6 +412,28 @@ def init_theme(theme_name: Optional[str] = None) -> str:
     return chosen
 
 
+def sanitize_curses_term() -> str:
+    """Switch macOS system ncurses 6.0 off terminfo entries that advertise `rep`.
+
+    Apple's system ncurses 6.0 (2015) has a `repeat_char` bug that casts
+    repeated non-ASCII code points to 8-bit char when `$TERM` (such as
+    `xterm-ghostty`) defines `rep`, corrupting box borders and block art.
+    `xterm-256color` supports 256 colors, mouse, and UTF-8 without `rep`.
+    """
+    term = os.environ.get("TERM", "")
+    nc_ver = getattr(curses, "ncurses_version", None)
+    if (
+        sys.platform == "darwin"
+        and nc_ver is not None
+        and tuple(nc_ver[:2]) < (6, 2)
+        and term
+        and term not in ("xterm-256color", "dumb", "vt100")
+    ):
+        os.environ["TERM"] = "xterm-256color"
+        return "xterm-256color"
+    return term
+
+
 def set_escdelay(ms: int = 25) -> None:
     """Best-effort immediate-Esc setup (curses may ignore this after initscr)."""
     os.environ.setdefault("ESCDELAY", str(ms))
@@ -384,6 +497,14 @@ def compact_home(path: str) -> str:
     return exp
 
 
+def _norm_limit(value: Any, default: int, lo: int = 1, hi: int = 100) -> int:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, n))
+
+
 def _normalize_prefs(raw: Dict[str, Any], fallback_theme: str = "") -> Dict[str, Any]:
     theme = raw.get("theme") or fallback_theme or DEFAULT_THEME
     thinking = str(raw.get("thinking") or "auto").strip().lower()
@@ -403,6 +524,9 @@ def _normalize_prefs(raw: Dict[str, Any], fallback_theme: str = "") -> Dict[str,
         "sketchybar": _norm_toggle(raw.get("sketchybar")),
         "reminders": _norm_toggle(raw.get("reminders")),
         "windowing": _norm_toggle(raw.get("windowing")),
+        "class_preview_limit": _norm_limit(raw.get("class_preview_limit"), DEFAULT_CLASS_PREVIEW_LIMIT),
+        "class_page_size": _norm_limit(raw.get("class_page_size"), DEFAULT_CLASS_PAGE_SIZE),
+        "due_preview_limit": _norm_limit(raw.get("due_preview_limit"), DEFAULT_DUE_PREVIEW_LIMIT),
     }
 
 
@@ -477,6 +601,9 @@ def load_ui_prefs(
         if "ai_model" in raw and current["ai_model"] and not env_model:
             prefs["ai_model"] = current["ai_model"]
         for key in OS_HOOK_KEYS:
+            if key in raw:
+                prefs[key] = current[key]
+        for key in ("class_preview_limit", "class_page_size", "due_preview_limit"):
             if key in raw:
                 prefs[key] = current[key]
     return prefs
@@ -689,6 +816,13 @@ def setting_display(prefs: Dict[str, Any], key: str) -> str:
         detected = detect_os_hooks().get(key, False)
         state = "detected" if detected else "not found"
         return f"{setting} · {state}"
+    if key in ("class_preview_limit", "class_page_size", "due_preview_limit"):
+        defaults = {
+            "class_preview_limit": DEFAULT_CLASS_PREVIEW_LIMIT,
+            "class_page_size": DEFAULT_CLASS_PAGE_SIZE,
+            "due_preview_limit": DEFAULT_DUE_PREVIEW_LIMIT,
+        }
+        return f"{_norm_limit(value, defaults[key])} items"
     return str(value or "")
 
 
@@ -713,6 +847,15 @@ def apply_auto_detect(prefs: Dict[str, Any], key: str) -> str:
         prefs[key] = "auto"
         detected = detect_os_hooks().get(key, False)
         return f"{OS_HOOK_LABELS.get(key, key)} -> auto ({'detected' if detected else 'not found'})"
+    if key == "class_preview_limit":
+        prefs[key] = DEFAULT_CLASS_PREVIEW_LIMIT
+        return f"Class Section Preview -> {DEFAULT_CLASS_PREVIEW_LIMIT} items"
+    if key == "class_page_size":
+        prefs[key] = DEFAULT_CLASS_PAGE_SIZE
+        return f"Load-More Step Size -> {DEFAULT_CLASS_PAGE_SIZE} items"
+    if key == "due_preview_limit":
+        prefs[key] = DEFAULT_DUE_PREVIEW_LIMIT
+        return f"Due Soon Initial Limit -> {DEFAULT_DUE_PREVIEW_LIMIT} items"
     return ""
 
 
@@ -1941,6 +2084,13 @@ def model_picker_loop(
         curses.curs_set(0)
 
 
+_INT_CHOICE_MAP: Dict[str, Tuple[int, Tuple[int, ...]]] = {
+    "class_preview_limit": (DEFAULT_CLASS_PREVIEW_LIMIT, CLASS_PREVIEW_CHOICES),
+    "class_page_size": (DEFAULT_CLASS_PAGE_SIZE, CLASS_PAGE_CHOICES),
+    "due_preview_limit": (DEFAULT_DUE_PREVIEW_LIMIT, DUE_PREVIEW_CHOICES),
+}
+
+
 def settings_loop(
     stdscr: Any,
     prefs: Dict[str, Any],
@@ -1952,6 +2102,7 @@ def settings_loop(
     state = dict(prefs)
     fields = list(SETTINGS_FIELDS)
     sel = 0
+    scroll = 0
     status = "Changes save immediately · a auto-detects only the current field"
     last_size: Optional[Tuple[int, int]] = None
     while True:
@@ -1959,24 +2110,31 @@ def settings_loop(
         if draw_bg is not None and (h, w) != last_size:
             draw_bg()
             last_size = (h, w)
-        box_h = draw_sheet_geometry(h, len(fields) + 2, min_h=10)
+        box_h = draw_sheet_geometry(h, len(fields) + 3, min_h=10)
         y0 = sheet_origin(h, box_h)
+        body_cap = max(1, box_h - 4)
+        if sel < scroll:
+            scroll = sel
+        elif sel >= scroll + body_cap:
+            scroll = sel - body_cap + 1
+        scroll = max(0, min(scroll, max(0, len(fields) - body_cap)))
+
         draw_sheet(stdscr, y0, box_h, title, surface="overlay")
         hits = HitRegistry()
         safe_addnstr(stdscr, y0 + 1, 2,
                      ellipsize("Per-field Auto-detect · Esc closes · changes persist to ui.json", w - 4),
                      max(1, w - 4), attr("muted", "overlay"))
-        for i, (key, label, kind) in enumerate(fields):
-            ry = y0 + 2 + i
+        for vis_i in range(body_cap):
+            i = scroll + vis_i
+            if i >= len(fields):
+                break
+            key, label, kind = fields[i]
+            ry = y0 + 2 + vis_i
             if ry >= y0 + box_h - 2:
                 break
             is_sel = i == sel
             value = setting_display(state, key)
             avail = max(4, w - 4)
-            # Right-aligned badge capped to half the sheet, with a fixed 2-column
-            # gutter. The label is ellipsized to the space *left of* the badge so
-            # the two columns can never overlap (overlap was what produced the
-            # `aUTo`-style mix).
             badge = f" {value} "
             badge_w = min(len(badge), max(4, avail // 2))
             label_w = max(1, avail - badge_w - 2)
@@ -1989,9 +2147,10 @@ def settings_loop(
                 safe_addnstr(stdscr, ry, max(2, w - badge_w - 1), ellipsize(badge, badge_w),
                              badge_w, attr("muted", "overlay"))
             hits.add(ry, 1, 1, avail, "setting_row", i)
+        right_txt = f"{sel + 1}/{len(fields)} · {status}" if len(fields) > body_cap else status
         sheet_footer(stdscr, y0, box_h,
                      "Enter:Edit   a:Auto-detect this   Space:Toggle   e:Type path   Esc:Close",
-                     right=status)
+                     right=right_txt)
         stdscr.refresh()
 
         try:
@@ -2013,9 +2172,6 @@ def settings_loop(
             continue
         if ch in ("\x1b", "q"):
             return state
-        # Gated vim navigation (no text input exists inside this sheet, so
-        # j/k/g/G are safe here; the `e` path prompt and pickers are separate
-        # loops that never reach this handler).
         nav = VimNav().feed_vim(ch)
         if nav == "up":
             sel = max(0, sel - 1)
@@ -2062,6 +2218,12 @@ def settings_loop(
                 state[key] = modes[(modes.index(cur) + 1) % len(modes)] if cur in modes else modes[0]
                 status = f"{label} -> {state[key]}"
                 changed = True
+            elif kind == "int_choice":
+                default_v, choices = _INT_CHOICE_MAP[key]
+                cur_v = _norm_limit(state.get(key), default_v)
+                state[key] = choices[(choices.index(cur_v) + 1) % len(choices)] if cur_v in choices else choices[0]
+                status = f"{label} -> {state[key]} items"
+                changed = True
             if changed and on_save is not None:
                 on_save(state)
             continue
@@ -2096,6 +2258,17 @@ def settings_loop(
                     state[key] = picked
                     status = f"{label} -> {picked}"
                     changed = True
+            elif kind == "int_choice":
+                _default_v, choices = _INT_CHOICE_MAP[key]
+                options = [(f"{n} items", n) for n in choices]
+                picked = picker_loop(stdscr, label, options,
+                                     draw_bg=draw_bg,
+                                     footer="↑/↓:Select   Enter:Confirm   Esc:Cancel")
+                last_size = None
+                if picked is not None:
+                    state[key] = int(picked)
+                    status = f"{label} -> {picked} items"
+                    changed = True
             elif kind == "toggle":
                 cur = _norm_toggle(state.get(key))
                 state[key] = TOGGLE_VALUES[(TOGGLE_VALUES.index(cur) + 1) % len(TOGGLE_VALUES)]
@@ -2116,9 +2289,10 @@ def render_summary_banner(
     expanded: bool = False,
     collapsed_lines: int = 4,
 ) -> int:
-    """Draw the green AI-summary callout above the preview; returns rows used.
+    """Draw the green AI-summary callout card above the preview; returns rows used.
 
     This is a virtual overlay: the source document is never modified.
+    Uses `callout` surface background and light borders for crisp contrast.
     """
     if w < 8 or max_h < 3:
         return 0
@@ -2133,26 +2307,48 @@ def render_summary_banner(
     box_h = min(max_h, len(visible) + 2)
     if box_h < 3:
         return 0
-    fill = attr("text", "base")
-    border = attr("success", "base", bold=True)
+    fill = attr("text", "callout")
+    border = attr("success", "callout", bold=True)
     for ry in range(y, y + box_h):
         safe_addnstr(stdscr, ry, x, " " * w, w, fill)
     title_txt = " ✦ AI Summary "
-    top = "╭─" + title_txt + "─" * max(0, w - 3 - len(title_txt) - 1) + "╮"
+    top = "╭─" + title_txt + "─" * max(0, w - 3 - len(title_txt)) + "╮"
     safe_addnstr(stdscr, y, x, ellipsize(top, w), w, border)
+    inner_w = max(1, w - 4)
     for i, line in enumerate(visible):
         ry = y + 1 + i
         safe_addnstr(stdscr, ry, x, "│ ", 2, border)
-        safe_addnstr(stdscr, ry, x + 2, ellipsize(line, max(1, w - 3)), max(1, w - 3),
-                     attr("text", "base"))
+        if line.startswith("#"):
+            heading = line.lstrip("#").strip()
+            safe_addnstr(stdscr, ry, x + 2, ellipsize(heading, inner_w), inner_w,
+                         attr("success", "callout", bold=True))
+        elif line.startswith(("- ", "* ", "• ")):
+            safe_addnstr(stdscr, ry, x + 2, "• ", 2, attr("accent", "callout", bold=True))
+            if inner_w > 2:
+                safe_addnstr(stdscr, ry, x + 4, ellipsize(line[2:].strip(), inner_w - 2),
+                             inner_w - 2, attr("text", "callout"))
+        else:
+            safe_addnstr(stdscr, ry, x + 2, ellipsize(line, inner_w), inner_w,
+                         attr("text", "callout"))
         safe_addnstr(stdscr, ry, x + w - 1, "│", 1, border)
-    hint = (" ╰─ e:collapse · Y:open in Obsidian " if expanded
-            else " ╰─ e:expand · Y:open in Obsidian ")
-    if truncated:
-        hint = " ╰─ e:expand · Y:open " if not expanded else " ╰─ e:collapse · Y:open "
+    hint = ("╰─ e:collapse · Y:open in Obsidian " if expanded
+            else "╰─ e:expand · Y:open in Obsidian ")
+    if len(hint) + 3 >= w:
+        hint = "╰─ e:collapse · Y:open " if expanded else "╰─ e:expand · Y:open "
     bottom = hint + "─" * max(0, w - len(hint) - 1) + "╯"
     safe_addnstr(stdscr, y + box_h - 1, x, ellipsize(bottom, w), w, border)
+    if max_h > box_h:
+        safe_addnstr(stdscr, y + box_h, x, " " * w, w, attr("text", "base"))
+        return box_h + 1
     return box_h
+
+
+_WK_GROUP_ICONS: Dict[str, str] = {
+    "Open": "◈",
+    "AI & Study": "✦",
+    "Notes & Course": "✎",
+    "Due Soon": "★",
+}
 
 
 def _bucket_groups(
@@ -2183,12 +2379,12 @@ def _which_key_layout(
         used = sum(1 + len(items) for _n, items in bucket) + max(0, len(bucket) - 1)
         heights.append(used)
     body_rows = max(heights) if heights else 1
-    box_h = min(body_rows + 3, max(5, h - 4))
+    box_h = min(body_rows + 4, max(6, h - 4))
     y0 = max(1, h - 3 - box_h + 1)
     return {
         "cols": cols, "box_w": w, "box_h": box_h, "inner_w": inner_w,
         "col_w": col_w, "y0": y0, "x0": 0, "bottom": y0 + box_h - 1,
-        "body_rows": body_rows, "body_cap": max(1, box_h - 3),
+        "body_rows": body_rows, "body_cap": max(1, box_h - 4),
         "buckets": buckets, "gap": gap,
     }
 
@@ -2200,7 +2396,7 @@ def which_key_loop(
     draw_bg: Callable[[], None],
     dispatch: Callable[[str], None],
     start_index: int = 0,
-    footer: str = "Key:Run now   ↑/↓:Move   Enter:Run selected   Esc/Space:Close",
+    footer: str = "Key:Run now   ↑/↓:Move   ←/→:Column   Enter:Run   Esc/Space:Close",
 ) -> None:
     """Which-Key drawer as a full-bleed bottom sheet (one surface, one gutter)."""
     flat: List[Tuple[str, str, str]] = [item for _g, items in groups for item in items]
@@ -2251,13 +2447,14 @@ def which_key_loop(
         max_rows = max(len(c) for c in columns) if columns else 0
         row_off = max(0, min(row_off, max(0, max_rows - body_cap)))
 
-        draw_sheet(stdscr, y0, box_h, title, surface="overlay")
+        sheet_title = title if title.lstrip().startswith(("◈", "✦", "★", "▸")) else f"◈ {title}"
+        draw_sheet(stdscr, y0, box_h, sheet_title, surface="overlay")
         hits = HitRegistry()
 
         column_x = [2 + c_i * (col_w + lay["gap"]) for c_i in range(cols)]
         for c_i in range(1, cols):
             dx = column_x[c_i] - lay["gap"]
-            for ry in range(y0 + 1, y0 + box_h - 2):
+            for ry in range(y0 + 1, y0 + box_h - 3):
                 safe_addnstr(stdscr, ry, dx, "│", 1, attr("muted", "overlay"))
 
         for c_i, entries in enumerate(columns):
@@ -2271,12 +2468,19 @@ def which_key_loop(
                 if entry[0] == "blank":
                     continue
                 if entry[0] == "group":
-                    safe_addnstr(stdscr, ry, cx, ellipsize(f"▸ {entry[1]}", col_w), col_w,
+                    g_name = entry[1]
+                    g_icon = _WK_GROUP_ICONS.get(g_name, "▸")
+                    g_head = f"{g_icon} {g_name} "
+                    safe_addnstr(stdscr, ry, cx, ellipsize(g_head, col_w), col_w,
                                  attr("accent", "overlay", bold=True))
+                    rem_rule = col_w - len(g_head) - 1
+                    if rem_rule > 2:
+                        safe_addnstr(stdscr, ry, cx + len(g_head), "─" * rem_rule, rem_rule,
+                                     attr("muted", "overlay"))
                     continue
                 _tag, fi, key, label, aid = entry
                 kdisp = f"[{key}]".ljust(gutter + 2)
-                arrow = " ➜ "
+                arrow = " → "
                 lbl_max = max(4, col_w - len(kdisp) - len(arrow))
                 if fi == idx:
                     txt = ellipsize(f"{kdisp}{arrow}{label}", col_w)
@@ -2291,6 +2495,11 @@ def which_key_loop(
                     safe_addnstr(stdscr, ry, cx + len(kdisp) + len(arrow),
                                  ellipsize(label, lbl_max), lbl_max, attr("text", "overlay"))
                 hits.add(ry, cx, 1, col_w, "wk_cell", aid)
+
+        if box_h >= 5:
+            sep_y = y0 + box_h - 3
+            sep_rule = "├" + "─" * max(0, w - 2) + "┤"
+            safe_addnstr(stdscr, sep_y, 0, ellipsize(sep_rule, w), w, attr("muted", "overlay"))
 
         pos = f"{idx + 1}/{len(flat_b)}" + ("  ↑/↓:scroll" if max_rows > body_cap else "")
         sheet_footer(stdscr, y0, box_h, footer, right=pos)

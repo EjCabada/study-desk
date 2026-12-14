@@ -613,7 +613,7 @@ hr.add(2, 0, 1, 20, "sidebar", 0)
 assert hr.hit(2, 5) == ("sidebar", 0) and hr.hit(3, 5) is None
 
 assert ui_mod.DEFAULT_THEME == "terminal", f"expected terminal default, got {ui_mod.DEFAULT_THEME!r}"
-assert len(ui_mod.THEME_NAMES) == 6
+assert len(ui_mod.THEME_NAMES) == 14
 pairs_seen = {}
 curses.has_colors = lambda: True
 curses.start_color = lambda: None
@@ -795,9 +795,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "obsidian://open?" in vtui.status_msg, f"expected Obsidian URI status, got {vtui.status_msg!r}"
 PY
   then
-    ok "study_ui 6 themes (256/8-color), Telescope, Subfolders, AI/ link+append & Obsidian URI"
+    ok "study_ui 14 themes (256/8-color), Telescope, Subfolders, AI/ link+append & Obsidian URI"
   else
-    bad "study_ui 6 themes (256/8-color), Telescope, Subfolders, AI/ link+append & Obsidian URI"
+    bad "study_ui 14 themes (256/8-color), Telescope, Subfolders, AI/ link+append & Obsidian URI"
   fi
 else
   skip "course & vault-ai curses UI checks" "python3 not available"
@@ -1265,10 +1265,27 @@ with tempfile.TemporaryDirectory() as tmp:
                    "[a] Vault AI", "[u] Upload", "Top 3 Active / Upcoming Courses"):
         assert needle in home_txt, needle
     assert "REL321" in home_txt and "CSE310" in home_txt
-    # The banner must be pure ASCII: no U+FFFD (replacement diamonds) and no
-    # non-ASCII glyphs that can render as tofu in a C/POSIX-locale terminal.
-    assert "\ufffd" not in "".join(course_mod.CourseTUI.HOME_ART)
-    assert all(ord(ch) < 128 for line in course_mod.CourseTUI.HOME_ART for ch in line)
+    # The banner must be clean printable block art: no U+FFFD (replacement
+    # diamonds), zero double-width EAW=W glyphs in UI strings, and sanitize_curses_term().
+    art_joined = "".join(course_mod.CourseTUI.HOME_ART)
+    assert "\ufffd" not in art_joined
+    assert all(ch.isprintable() for line in course_mod.CourseTUI.HOME_ART for ch in line)
+    import unicodedata
+    for ui_rel in ("share/study-tui/study_ui.py", "bin/course"):
+        ui_src = open(os.path.join(root, ui_rel), encoding="utf-8").read()
+        wide = [ch for ch in ui_src if ord(ch) > 127 and unicodedata.east_asian_width(ch) in ("W", "F")]
+        assert not wide, f"{ui_rel} must not contain East_Asian_Width W/F chars: {set(wide)}"
+    orig_term = os.environ.get("TERM")
+    try:
+        if sys.platform == "darwin" and tuple(getattr(curses, "ncurses_version", (9, 9))[:2]) < (6, 2):
+            os.environ["TERM"] = "xterm-ghostty"
+            assert ui.sanitize_curses_term() == "xterm-256color"
+            assert os.environ.get("TERM") == "xterm-256color"
+    finally:
+        if orig_term is None:
+            os.environ.pop("TERM", None)
+        else:
+            os.environ["TERM"] = orig_term
     # Ghostty Quick Terminal is ~52% height: every action and all Top 3
     # courses must remain visible without scrolling.
     for short_h in (14, 18, 22, 25):
@@ -1323,9 +1340,20 @@ with tempfile.TemporaryDirectory() as tmp:
     rel = next(c for c in ct.store.courses if c["name"] == "REL321")
     rows = course_mod.build_middle_rows(rel, dict(ct.expanded), "")
     sections = [r["section"] for r in rows if r.get("kind") == "section_toggle"]
-    assert sections == ["docs", "assignments", "notes", "transcripts", "ai_chats"], sections
+    assert sections == ["docs", "assignments", "exams", "notes", "transcripts", "ai_chats"], sections
     labels = [r["label"] for r in rows if r.get("kind") == "section_toggle"]
-    assert labels == ["Course Docs", "Assignments & Exams", "Notes", "Transcripts", "AI Chats"], labels
+    assert labels == [
+        "Course Docs", "Assignments & Homework", "Tests & Quizzes",
+        "Notes", "Transcripts", "AI Chats",
+    ], labels
+    with_other = dict(rel, assignments=list(rel.get("assignments", [])) + [
+        {"kind": "assignment", "category": "other", "course": "REL321", "title": "Peer Feedback Form", "completed": False}
+    ])
+    other_rows = course_mod.build_middle_rows(with_other, dict(ct.expanded), "")
+    assert [r["section"] for r in other_rows if r.get("kind") == "section_toggle"] == [
+        "docs", "assignments", "exams", "other", "notes", "transcripts", "ai_chats"
+    ]
+    assert any(r.get("title") == "Peer Feedback Form" for r in _section_items(other_rows, "other"))
     for row in rows:
         name = (row.get("display_name") or row.get("filename") or "").lower()
         assert "-summary" not in name and ".ai/" not in name, name
@@ -1401,6 +1429,90 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "Policy five" in expanded_txt and "e:collapse" in expanded_txt
     assert open(scene["syllabus"], encoding="utf-8").read() == before_source, "source must stay untouched"
     assert ct._item_summary(ct._selected_middle_item())[0] == scene["summary_syllabus"]
+    # AI summary banner & draw_box must use callout/overlay surfaces with clean light borders
+    assert "╭─" in banner_txt and "╰─" in banner_txt, "summary banner must have flush rounded borders"
+    assert "callout" in ui.SURFACES and ui.THEME_PAIR_COUNT == 45
+
+    # Progressive disclosure & pagination in class window
+    import time
+    now = time.time()
+    many_course = {
+        "name": "CS999",
+        "docs": [],
+        "exams": [{"kind": "exam", "category": "exam", "course": "CS999", "title": f"Quiz {i}", "completed": False, "due_epoch": now + i * 86400} for i in range(1, 5)],
+        "assignments": [{"kind": "assignment", "category": "assignment", "course": "CS999", "title": f"HW {i}", "completed": i > 6, "due_epoch": now + i * 86400} for i in range(1, 13)],
+        "notes": [{"kind": "course_note", "course": "CS999", "title": f"Note {i}", "display_name": f"Note {i}", "filename": f"Note {i}.md", "subfolder": ""} for i in range(1, 9)],
+        "transcripts": [],
+        "ai_chats": [],
+        "has_syllabus": True,
+    }
+    p_rows = course_mod.build_middle_rows(many_course, dict(ct.expanded), "", {}, preview_limit=5, page_size=10)
+    assign_shown = [r for r in _section_items(p_rows, "assignments") if r.get("kind") == "assignment"]
+    assert len(assign_shown) == 5 and all(not r["completed"] for r in assign_shown), "default preview shows top 5 open assignments"
+    assign_more = [r for r in _section_items(p_rows, "assignments") if r.get("kind") == "load_more"]
+    assert assign_more and "12 total" in assign_more[0]["label"], assign_more
+    exam_shown = [r for r in _section_items(p_rows, "exams") if r.get("kind") == "exam"]
+    assert len(exam_shown) == 4, len(exam_shown)
+    p_rows2 = course_mod.build_middle_rows(many_course, dict(ct.expanded), "", {}, section_limits={"assignments": 10}, preview_limit=5, page_size=10)
+    assign_shown2 = [r for r in _section_items(p_rows2, "assignments") if r.get("kind") == "assignment"]
+    assert len(assign_shown2) == 10, len(assign_shown2)
+    notes_more = [r for r in _section_items(p_rows, "notes") if r.get("kind") == "load_more"]
+    assert notes_more and "3 hidden" in notes_more[0]["label"], notes_more
+
+    # Due Soon windows (7d/14d/30d), separated vs timeline view, pagination & AI Study Planner
+    due_courses = [
+        {
+            "name": "BIO101",
+            "exams": [
+                {"kind": "exam", "course": "BIO101", "title": "Quiz 1", "completed": False, "due_epoch": now + 3 * 86400, "has_time": 0},
+                {"kind": "exam", "course": "BIO101", "title": "Midterm", "completed": False, "due_epoch": now + 20 * 86400, "has_time": 0},
+            ],
+            "assignments": [
+                {"kind": "assignment", "course": "BIO101", "title": f"Lab {i}", "completed": False, "due_epoch": now + i * 86400, "has_time": 0}
+                for i in range(1, 18)
+            ],
+        }
+    ]
+    sep_7 = course_mod.build_due_soon_rows(due_courses, days_ahead=7, now_ts=now, view_mode="separated", preview_limit=15)
+    sep_30 = course_mod.build_due_soon_rows(due_courses, days_ahead=30, now_ts=now, view_mode="separated", preview_limit=15, page_size=10)
+    assert any(r.get("kind") == "section_toggle" and r.get("section") == "due_assignments" for r in sep_7)
+    assert any(r.get("kind") == "section_toggle" and r.get("section") == "due_exams" for r in sep_7)
+    assert not any(r.get("title") == "Midterm" for r in sep_7), "7d window must exclude 20d exam"
+    assert any(r.get("title") == "Midterm" for r in sep_30), "30d window must include 20d exam"
+    assert any(r.get("kind") == "load_more" and r.get("section") == "due_assignments" for r in sep_30)
+    tl_30 = course_mod.build_due_soon_rows(due_courses, days_ahead=30, now_ts=now, view_mode="timeline", preview_limit=15)
+    assert any(r.get("kind") == "header" and "This Week" in r.get("label", "") for r in tl_30)
+    assert any(r.get("timeline_row") for r in tl_30)
+
+    # Interactive Due Soon controls + AI Study Planner toggle in CourseTUI
+    ct.course_idx = 0
+    ct.pane = 1
+    ct._set_due_window(30)
+    ct._toggle_due_view()
+    assert ct.due_days == 30 and ct.due_view == "timeline"
+    ct._toggle_planner()
+    assert ct.show_planner is True and ct.show_preview is True
+    scr.clear_cells()
+    ct.draw()
+    planner_txt = "\n".join(scr.row(y) for y in range(scr.h))
+    assert "AI Study Planner" in planner_txt and "No Deadlines" in planner_txt, planner_txt
+    sample_plan = course_mod.CourseTUI._build_heuristic_plan(
+        due_courses[0]["exams"] + due_courses[0]["assignments"], 30
+    )
+    assert "Tackle Next" in sample_plan and "Watch Out For" in sample_plan and "Suggested Study Order" in sample_plan
+
+    # New limit settings persist and preserve existing indices 0..6
+    assert [f[0] for f in ui.SETTINGS_FIELDS[:7]] == [
+        "vault_dir", "todos_db", "ai_model", "open_mode", "sketchybar", "reminders", "windowing"
+    ]
+    prefs["class_preview_limit"] = 3
+    prefs["class_page_size"] = 15
+    prefs["due_preview_limit"] = 20
+    ui.save_ui_prefs(prefs, path=prefs_path)
+    reloaded_lim = ui.load_ui_prefs(path=prefs_path)
+    assert reloaded_lim["class_preview_limit"] == 3
+    assert reloaded_lim["class_page_size"] == 15
+    assert reloaded_lim["due_preview_limit"] == 20
 PY
   then
     ok "Home, Settings auto-detect/persistence, sections, read-only & summary banner"

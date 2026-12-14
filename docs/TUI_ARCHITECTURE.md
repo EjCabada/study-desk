@@ -31,11 +31,11 @@ fallback to the retired `~/.local/share/study-tui` stow path.
 ## 2. Style system (roles × surfaces)
 
 - **Roles** (foreground): `text muted accent success warn danger badge`
-- **Surfaces** (background): `base panel overlay chrome` — `base` is the terminal
-  default (`-1`), `panel` = sidebar, `overlay` = bottom sheets, `chrome` = header/footer.
+- **Surfaces** (background): `base panel overlay chrome callout` — `base` is the terminal
+  default (`-1`), `panel` = sidebar (distinct per-theme shade), `overlay` = bottom sheets, `chrome` = header/footer, `callout` = green-tinted AI card background.
 - `PAIR_IDS` allocates one curses pair per `(surface, role)` plus `SPECIALS`
   (`header header_accent tab_active sel_focus sel_idle footer footer_key status
-  status_accent scrollbar`) → currently **38 pairs** (`THEME_PAIR_COUNT`).
+  status_accent scrollbar`) → currently **45 pairs** (`THEME_PAIR_COUNT`).
 - **Rule:** never use `attr("fg")`-style pairs on a surface you did not also fill.
   Draw through `ui.attr(role, surface)` / `ui.special(name)` so text always carries
   the surface background (no `49` holes). The tests assert this per theme.
@@ -74,6 +74,9 @@ right-aligned pane indicator (`panes 1·2`).
 | `show_preview` | bool | course (`p`) |
 | `show_sidebar` | bool | course (`b`, session-only; boot forces shown) |
 | `show_left` / `show_right` | bool | vault-ai (`b` / `v`) |
+| `class_preview_limit` | int (`3\|5\|8\|10`, default `5`) | course (Settings) |
+| `class_page_size` | int (`5\|10\|15\|20`, default `10`) | course (Settings) |
+| `due_preview_limit` | int (`5\|10\|15\|20\|30`, default `15`) | course (Settings) |
 
 The legacy `~/.config/study-desk/ui.json` is migrated once on load. Unknown keys are
 dropped by `_normalize_prefs` — add new keys there **and** in `PANE_PREFS` if they are
@@ -181,13 +184,19 @@ the first. `draw()` must tolerate a missing pane 1 (zen) — titles/`bounds` are
 | `Space` / `?` | Which-Key |
 
 ### Row model (`build_middle_rows` / `build_due_soon_rows`)
-The middle pane is exactly five collapsible sections, in order: **Course Docs**
-(`Syllabus.md`, `Modules.md`, `Index.md`), **Assignments & Exams**, **Notes**
+The middle pane has distinct collapsible sections, in order: **Course Docs**
+(`Syllabus.md`, `Modules.md`, `Index.md`), **Assignments & Homework**, **Tests & Quizzes**,
+optional **Other Tasks** (catch-all emitted only when non-empty), **Notes**
 (human `.md` only), **Transcripts** (`.txt`/`.srt`/`.md`), and **AI Chats**
 (`AI/**`). Each section is one `section_toggle` row (`▾/▸`, count) that Enter or a
-click collapses; `expanded` persists in memory. `_is_selectable` excludes plain
+click collapses; `expanded` persists in memory. Non-search views cap each section at
+`class_preview_limit` (default `5`, open items prioritized in task sections) and append
+a selectable `load_more` row (`Show N more`) that expands by `class_page_size` (`10`).
+In **★ Due Soon**, an interactive toolbar supports time windows (`7d`/`14d`/`30d`, `W`),
+views (`By Type` separated vs `Timeline` horizon bands, `V`), `due_preview_limit` (`15`)
+pagination, and a toggleable **AI Study Planner** (`P`) in Pane 3. `_is_selectable` excludes plain
 headers/spacers/section empties/empty hints, so `_selected_middle_item` can land on
-a section header. `_reset_course_state` deliberately starts on the first real file,
+a section header or `load_more` row. `_reset_course_state` deliberately starts on the first real file,
 not a header. Generated `-summary.md` files and `AI/summaries/` (plus legacy `.ai/`)
 are never listed. Folder tree: root items first, then `▸/▾` folders by depth; `folder_state`
 defaults open.
@@ -333,6 +342,13 @@ tmux -L smoke capture-pane -p -e -t c   # add -e to inspect SGR colors
 13. **Summaries live in a dedicated folder, sources are immutable.** Write only to
     `<Course>/AI/summaries/`, never into `Notes/` or the source document; read the
     legacy `.ai/summaries/` and `Notes/` paths for old caches.
+14. **Sanitize `$TERM` before `curses.wrapper` and avoid `EAW=W` emojis.** macOS
+    system ncurses 6.0 has a `repeat_char` (`rep`) bug that casts repeated
+    non-ASCII code points to 8-bit `char` when `$TERM` (such as `xterm-ghostty`)
+    advertises `rep`, corrupting block art, horizontal rules, and bottom sheets.
+    Call `ui.sanitize_curses_term()` before `curses.wrapper()` (switches to
+    `xterm-256color`), and keep all TUI glyphs single-width (`EAW != W/F`, e.g.
+    `◆` instead of `⚡`) so rows never overflow pane dividers.
 
 ## 9. Change recipes
 
