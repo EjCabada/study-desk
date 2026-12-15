@@ -1,21 +1,16 @@
 """Console-script entry points for `uv tool install .` / `pipx install .`.
 
-The real CLIs live in ``bin/`` (repository checkout layout) and are loaded at
-call time, so the exact same source files back both the repo checkout and the
-installed wheel (where ``bin/`` and ``share/`` are vendored under
-``study_desk/_vendor``).
+Python commands load at call time. Wheels vendor
+``bin/`` and ``share/`` under ``study_desk/_vendor``.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import os
 import sys
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
-
-_TOOLS = ("course", "vault-ai", "vault-ask", "canvas-sync", "lecturedl")
 
 
 def _tool_path(tool: str) -> Path:
@@ -32,33 +27,28 @@ def _tool_path(tool: str) -> Path:
     )
 
 
-def _load(tool: str):
-    module_name = f"study_desk_cli_{tool.replace('-', '_')}"
-    cached = sys.modules.get(module_name)
-    if cached is not None:
-        return cached
-    path = _tool_path(tool)
-    spec = importlib.util.spec_from_file_location(module_name, str(path))
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 def course() -> int:
-    return int(_load("course").main() or 0)
+    from study_desk.course.cli import main
+
+    return main()
 
 
 def vault_ai() -> int:
-    return int(_load("vault-ai").main() or 0)
+    from study_desk.chat.cli import main
+
+    return main()
 
 
 def vault_ask() -> int:
-    return int(_load("vault-ask").main() or 0)
+    from study_desk.ask.cli import main
+
+    return main()
 
 
 def canvas_sync() -> int:
-    return int(_load("canvas-sync").main() or 0)
+    from study_desk.canvas.cli import main
+
+    return main()
 
 
 def lecturedl() -> int:

@@ -6,17 +6,23 @@ This checkout owns five commands and the shared curses kit. The launchers in `~/
 
 | Task | Start here | Relevant symbols or sections |
 | --- | --- | --- |
-| Install, checkout vs wheel | [pyproject.toml](pyproject.toml), [study_desk/entrypoints.py](study_desk/entrypoints.py), [install.sh](install.sh) | `[project.scripts]`, `_tool_path`, `_load`, wheel `_vendor/{bin,share}`, prefs init, `--skip-link` |
-| Course files, tasks, links, renames | [bin/course](bin/course) | `CourseStore.reload`, `ensure_task_row`, `link_note_and_assignment`, `migrate_note_titles` |
-| Home, Hub, Due Soon, planner | [bin/course](bin/course) | `build_middle_rows`, `build_due_soon_rows`, `CourseTUI.draw_home`, `_layout`, `_ensure_study_plan`, `draw` |
-| Search, import, open, key dispatch | [bin/course](bin/course) | `_open_telescope`, `_run_upload_import`, `_open_path`, `ACTION_GROUPS`, `_dispatch_palette_action`, `run` |
-| Chat persistence, composer, streaming | [bin/vault-ai](bin/vault-ai) | `ChatStore`, `VaultAITUI._draw_composer`, `_handle_submitted_text`, `_start_inference`, `_drain_stream_queue`, `WHICH_KEY_GROUPS`, `run` |
-| Retrieval, prompts, backends, quizzes | [bin/vault-ask](bin/vault-ask) | `VaultIndex`, `EmbeddingCache`, `build_rag_messages`, `run_map_reduce`, `create_session`, `read_cached_summary`, `run_quiz_session`, `main` |
-| Canvas feed, API, syllabus, archive, tasks | [bin/canvas-sync](bin/canvas-sync) | `parse_ics_events`, `sync_canvas_api_enrichment`, `write_vault_files`, `import_syllabus`, `archive_course`, `upsert_todos` |
+| Install, checkout vs wheel | [pyproject.toml](pyproject.toml), [study_desk/entrypoints.py](study_desk/entrypoints.py), [install.sh](install.sh) | `[project.scripts]`, `_tool_path` for Bash, package CLI modules for Python, wheel `_vendor/{bin,share}`, prefs init, `--skip-link` |
+| Course files, tasks, links, renames | [store.py](study_desk/course/store.py), [notes.py](study_desk/course/notes.py) | `CourseStore.reload`, `ensure_task_row`, `link_note_and_assignment`, `migrate_note_titles` |
+| Home, Hub, Due Soon, planner | [rows.py](study_desk/course/rows.py), [planner.py](study_desk/course/planner.py), [home.py](study_desk/course/home.py), [views.py](study_desk/course/views.py) | `build_middle_rows`, `build_due_soon_rows`, `StudyPlanner`, `draw_home`, `pane_layout`, `draw` |
+| Search and sibling launches | [search.py](study_desk/course/search.py), [telescope.py](study_desk/course/telescope.py), [imports.py](study_desk/course/imports.py), [commands.py](study_desk/course/commands.py) | `grep_files`, `open_telescope`, `_run_upload_import`, `_run_cmd_inline` |
+| Course actions, event loop and CLI | [actions.py](study_desk/course/actions.py), [controller.py](study_desk/course/controller.py), [cli.py](study_desk/course/cli.py) | `_open_path`, `ACTION_GROUPS`, `_dispatch_palette_action`, `CourseTUI.run`, `main` |
+| Chat CLI, loop and rendering | [cli.py](study_desk/chat/cli.py), [controller.py](study_desk/chat/controller.py), [views.py](study_desk/chat/views.py) | `main`, `VaultAITUI.run`, `pane_bounds`, `draw_composer`, `mouse_target` |
+| Chat commands, prompt history and streaming | [actions.py](study_desk/chat/actions.py), [composer.py](study_desk/chat/composer.py), [stream.py](study_desk/chat/stream.py) | `WHICH_KEY_GROUPS`, `_handle_submitted_text`, `_edit_composer`, `_start_inference`, `_drain_stream_queue` |
+| Retrieval, prompts, backends, quizzes | [ask](study_desk/ask), [ask/cli.py](study_desk/ask/cli.py) | `VaultIndex`, `EmbeddingCache`, `build_rag_messages`, `run_map_reduce`, `create_session`, `read_cached_summary`, `run_quiz_session`, `main` |
+| Canvas feed, API, syllabus, archive, tasks | [canvas](study_desk/canvas), [launcher](bin/canvas-sync) | `parse_ics_events`, `sync_canvas_api_enrichment`, `write_vault_files`, `import_syllabus`, `archive_course`, `run_sync`, `upsert_todos` |
 | Lecture media and transcripts | [bin/lecturedl](bin/lecturedl) (Bash) | `print_help`, argument parsing, `run_encode_step`, `run_whisper_step`, `write_formatted_txt`, auto-summary |
-| Shared styling, widgets, settings, openers | [study_ui.py](share/study-tui/study_ui.py) | `pair_spec`, `markdown_rows`, `read_key`, `VimNav`, `draw_sheet`, `settings_loop`, `load_ui_prefs`, `open_document`, `open_command` |
+| Paths, environment and preferences | [config](study_desk/config), [tool lookup](study_desk/integrations/tools.py) | `load_env_config`, `ui_pref_paths`, `load_ui_prefs`, `save_ui_prefs`, `sync_config_env`, `load_study_ui`, `gui_env` |
+| SQLite repositories | [storage](study_desk/storage) | `todos.load_task_maps`, `todos.sync_task`, `load_course_progress`, `ChatStore`, `EmbeddingCache` |
+| Vault text, layout and summaries | [vault](study_desk/vault) | `parse_frontmatter`, `append_under_section`, `atomic_write`, `index_course_files`, `read_cached_summary`, `write_cached_summary` |
+| Shared styling, terminal, Markdown, widgets and Settings | [ui](study_desk/ui), [study_ui.py facade](share/study-tui/study_ui.py) | `pair_spec`, `markdown_rows`, `read_key`, `VimNav`, `draw_sheet`, `settings_loop`, `load_ui_prefs` |
+| Document launches and desktop notifications | [documents.py](study_desk/integrations/documents.py), [desktop.py](study_desk/integrations/desktop.py) | `open_document`, `open_command`, `editor_argv`, `notify_bar_and_reminders`, `trigger_todo_updated` |
 
-Read [TUI architecture](docs/TUI_ARCHITECTURE.md) before UI changes. See the [package map and PR plan](docs/REFACTORING_ROADMAP.md) for source ranges, test locations and known gaps. The [short](docs/AI_HANDOFF_SUMMARY.md) and [long](docs/STUDY_DESK_AI_HANDOFF.md) handoffs give historical context. Check counts, paths and bindings against current code and tests.
+Read [TUI architecture](docs/TUI_ARCHITECTURE.md) before UI changes. See the [package map and PR plan](docs/REFACTORING_ROADMAP.md) for source ranges, test locations and known gaps. The [handoff](docs/STUDY_DESK_AI_HANDOFF.md) gives historical context. Check counts, paths and bindings against current code and tests.
 
 ## Working rules
 

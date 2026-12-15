@@ -1,6 +1,6 @@
 # Study Desk package map and refactoring roadmap
 
-Keep the checkout runnable without installation and the installed commands usable through `uv tool install .` or `pipx install .`. Move one responsibility at a time behind the existing commands, starting with paths and config. Keep both event loops in place until their data, drawing and command dependencies have independent tests. All package names below are **proposals**. The current package contains only `__init__.py` and `entrypoints.py`.
+Keep the checkout runnable without installation and the installed commands usable through `uv tool install .` or `pipx install .`. Move one responsibility at a time behind the existing commands, starting with paths and config. Keep both event loops in place until their data, drawing and command dependencies have independent tests. The first two extractions live in `study_desk/config/` and `study_desk/integrations/tools.py`. Later package names are proposals.
 
 [Duplication map](#cross-file-duplication-and-package-ownership) · [Dotfiles](#dotfiles-boundary) · [PR sequence](#pr-sequence) · [Verification](#verification)
 
@@ -124,7 +124,7 @@ Keep each move reversible by changing the delegate back. Avoid schema migrations
 
 ## Verification
 
-The normal `./tests/run-tests.sh` run passed 16 checks with zero skips. An isolated HOME with no opener passed 15 and failed runner 1376. Course selects Obsidian at 4763–4769 before the tile guard in that environment. A clean wheel built and installed under Python 3.15.3. All five checkout commands and installed `lecturedl` passed `--help`. The four installed Python commands failed at entrypoints 41–42 because `spec_from_file_location` returned `None` for an extensionless script. These are pre-existing results, independent of the proposed moves.
+Before PR 0, the normal `./tests/run-tests.sh` run passed 16 checks with zero skips. With an isolated HOME and no opener, the Home block failed because Course selected Obsidian before the tile guard. All five checkout commands and installed `lecturedl` passed `--help` on Python 3.15.3. The four installed Python commands failed because `spec_from_file_location` could not infer a loader for an extensionless script.
 
 ### Runner and probe
 
@@ -138,13 +138,18 @@ The shell harness sets `XDG_STATE_HOME`, `VAULT_ASK_NO_WARM=1` and `STUDY_DESK_H
 (
   export XDG_STATE_HOME="$(mktemp -d)/state"
   export VAULT_ASK_NO_WARM=1 STUDY_DESK_HEADLESS=1
-  sed -n '1208,1515p' tests/run-tests.sh | python3 -B - "$PWD"
+  awk '
+    /^echo "== Home screen/ { home = 1 }
+    home && /^  if python3/ { body = 1; next }
+    body && /^PY$/ { exit }
+    body { print }
+  ' tests/run-tests.sh | python3 -B - "$PWD"
 )
 ```
 
 ### Wheel smoke test
 
-Run from the repo root with `uv`. This uses a temporary environment, executes outside the repo and leaves the user's tool installation alone. A nonzero result is expected until PR 0b. Use the same interpreter for both runs and inspect differences before changing flags.
+Run from the repo root with `uv`. This uses a temporary environment, executes outside the repo and leaves the user's tool installation alone. Use the same interpreter for both runs and inspect differences before changing flags.
 
 ```bash
 python3 -B - <<'PY'

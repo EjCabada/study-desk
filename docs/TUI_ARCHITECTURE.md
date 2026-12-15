@@ -1,7 +1,7 @@
 # Study Desk & Vault AI — TUI Architecture Map
 
-> **Read this before editing `bin/course`, `bin/vault-ai`, or
-> `share/study-tui/study_ui.py`.** It is the 200-line substitute for reading
+> **Read this before editing `study_desk/course/`, `study_desk/chat/`, or
+> the shared UI.** It is the 200-line substitute for reading
 > ~8,000 lines of code. Everything below is a contract enforced by
 > `tests/run-tests.sh` (the "TUI invariants" block) and `tests/tui_probe.py`.
 > Deep history: `git log -n 10 --stat -- bin/course`.
@@ -9,24 +9,28 @@
 ## 1. Files & import graph
 
 ```
-share/study-tui/study_ui.py   shared kit (no app state)
-        ▲                  ▲
-        │ import           │ import
-bin/course       bin/vault-ai
-   (Study Desk, Tier 1/2/3)    (persistent RAG chat)
-        │                       │
-        ├── CourseStore          ├── ChatStore (chats.db, SQLite WAL)
-        │   (vault + todos.db)   ├── vault_ask_lib (retrieval + inference)
-        ├── scripts/open-doc.sh  └── scripts/open-doc.sh
-        └── canvas-sync / lecturedl / vault-ai / vault-ask
+course/cli.py → course/controller.py
+                  ├── store.py / notes.py
+                  ├── rows.py / planner.py / home.py / views.py
+                  └── actions.py / commands.py / imports.py / search.py / telescope.py
+chat/cli.py   → chat/controller.py
+                  ├── views.py / composer.py / actions.py
+                  └── stream.py → ask/turns.py
+              Uses storage/chats.py for session and message persistence.
 ```
 
-`study_ui` is loaded by `course._load_study_ui()` / `vault-ai._load_study_ui()` from
-`<repo>/share/study-tui/` (or the vendored `study_desk/_vendor/share/study-tui/`
-copy in an installed wheel) and reused from `sys.modules["study_ui"]` — tests rely
-on that to inject `DEFAULT_UI_PREFS_PATH` / `LEGACY_UI_PREFS_PATH`. Runtime tool
-discovery prefers the script's own repo sibling, then `~/.local/bin`; there is no
-fallback to the retired `~/.local/share/study-tui` stow path.
+Both apps share the `study_ui` compatibility facade through
+[integrations/tools.py](../study_desk/integrations/tools.py). It resolves the kit in
+`share/study-tui/` in a checkout or `study_desk/_vendor/share/study-tui/` in a wheel
+and reuses `sys.modules["study_ui"]` so the apps see the same preference paths.
+Sibling commands resolve from the checkout or vendored `bin/` before `~/.local/bin`.
+
+The implementation lives in [theme.py](../study_desk/ui/theme.py),
+[terminal.py](../study_desk/ui/terminal.py), [markdown.py](../study_desk/ui/markdown.py),
+[widgets.py](../study_desk/ui/widgets.py), and [settings.py](../study_desk/ui/settings.py).
+Document and command launching live in [documents.py](../study_desk/integrations/documents.py).
+Canvas sync and Course share desktop notifications through
+[desktop.py](../study_desk/integrations/desktop.py).
 
 ## 2. Style system (roles × surfaces)
 
@@ -41,7 +45,7 @@ fallback to the retired `~/.local/share/study-tui` stow path.
   the surface background (no `49` holes). The tests assert this per theme.
 - `special("status"/"status_accent")` adds `A_REVERSE` on the `terminal` theme
   (all backgrounds are `-1` there) → Vim-style statusline without hard-coded colors.
-- Themes: `THEME_NAMES` (6) + `THEME_LABELS`; `pair_spec(theme)` is the single table
+- Themes: `THEME_NAMES` (14) + `THEME_LABELS`; `pair_spec(theme)` is the single table
   used by `init_theme`. Add a theme = add to `THEME_SPECS` + `THEME_NAMES` + labels.
 
 ### Chrome ladder (why it looks the way it does)
@@ -60,7 +64,10 @@ right-aligned pane indicator (`panes 1·2`).
 
 ## 3. Prefs (single XDG file, merge-on-write)
 
-`~/.local/state/study-desk/ui.json` — `load_ui_prefs` / `save_ui_prefs`.
+`~/.local/state/study-desk/ui.json` — `load_ui_prefs` / `save_ui_prefs`. The UI
+facade forwards current paths to [config/prefs.py](../study_desk/config/prefs.py).
+Detector callbacks come from [config/detection.py](../study_desk/config/detection.py)
+and are resolved through the facade when Settings uses them.
 
 | Key | Values | Owner |
 | :--- | :--- | :--- |
@@ -78,9 +85,10 @@ right-aligned pane indicator (`panes 1·2`).
 | `class_page_size` | int (`5\|10\|15\|20`, default `10`) | course (Settings) |
 | `due_preview_limit` | int (`5\|10\|15\|20\|30`, default `15`) | course (Settings) |
 
-The legacy `~/.config/study-desk/ui.json` is migrated once on load. Unknown keys are
-dropped by `_normalize_prefs` — add new keys there **and** in `PANE_PREFS` if they are
-booleans. Env overrides: `STUDY_TUI_THEME`, `STUDY_DESK_OPEN_MODE`, `STUDY_DESK_VAULT_DIR`, `TODO_DB_PATH`, `VAULT_ASK_MODEL`, `VAULT_ASK_THINKING`.
+On first load, migration checks the legacy XDG state file under
+`course-hub/ui.json`, followed by `~/.config/course-hub/ui.json`. Merge writes
+preserve existing on-disk keys. The UI exposes fields from `normalize_prefs`.
+Register pane visibility fields in `PANE_PREFS`. Env overrides: `STUDY_TUI_THEME`, `STUDY_DESK_OPEN_MODE`, `STUDY_DESK_VAULT_DIR`, `TODO_DB_PATH`, `VAULT_ASK_MODEL`, `VAULT_ASK_THINKING`.
 
 ### Settings sheet, detection & config.env sync
 
@@ -116,14 +124,14 @@ ui.sheet_footer(stdscr, y0, box_h, footer, right=pos)
 | Sheet | Builder | Notes |
 | :--- | :--- | :--- |
 | Which-Key | `which_key_loop` / `_which_key_layout` | 1/2/3 columns (`w<60 / <84 / ≥84`), whole groups per column, auto-scroll keeps the selection visible |
-| Telescope | `CourseTUI._open_telescope` | prompt row + `├──┬──┤` split: results left, preview right; 120 ms debounce |
+| Telescope | `telescope.open_telescope` | prompt row + `├──┬──┤` split: results left, preview right. Query edits use a 120 ms debounce and the sheet restores blocking input |
 | List picker | `picker_loop` | course/model/source pickers |
-| Theme picker | `theme_picker_loop` | live preview; Esc reverts |
+| Theme picker | `theme_picker_loop` | redraws the backdrop when the previewed theme or terminal size changes; Esc reverts |
 | Confirm | `confirm_loop` | destructive guard; **only `y`/`Y` confirms** |
 
 Geometry contract: body rows are `y0+1 … y0+box_h-3`, footer at `y0+box_h-2`.
 
-## 5. Study Desk (`bin/course`)
+## 5. Study Desk (`study_desk/course/`)
 
 **Role:** navigator + dispatcher (preview off by default; no in-app reading loop).
 
@@ -218,8 +226,13 @@ The scope label sits on the prompt row (`> query▏ · This Course`) so "what I 
 The preview strips YAML frontmatter and shows a few lines of context around grep hits.
 
 ### Data
-`CourseStore` scans `~/vault/Classes/<Course>/{Assignments,Notes,Files,AI}` +
-`todos.db` (`canvas_links`). `create_dated_note` writes clean stems (`title:` quoted via
+
+`CourseStore` gets browser paths from [vault/layout.py](../study_desk/vault/layout.py)
+and reads task and Canvas UID maps from [storage/todos.py](../study_desk/storage/todos.py).
+The browser walks nested notes, transcripts and exports. Vault Ask indexes the
+top level of the course's supported folders.
+[storage/chats.py](../study_desk/storage/chats.py) owns chat persistence and delegates
+Markdown export to [vault/exports.py](../study_desk/vault/exports.py). `create_dated_note` writes clean stems (`title:` quoted via
 `ui.yaml_str`), `rename_note` moves folders and rewrites `title:`/H1,
 `migrate_note_titles --apply` renames legacy `YYYY-MM-DD-*` and rewrites wikilinks.
 
@@ -246,7 +259,7 @@ The preview strips YAML frontmatter and shows a few lines of context around grep
 
 * `summary_path_for` is `<Course>/AI/summaries/<stem>-summary.md`; legacy
   `.ai/summaries/<stem>-summary.md` and `Notes/<stem>-summary.md` are still read via
-  `find_summary_path`/`legacy_summary_paths` (keep all three in sync).
+  [vault/summaries.py](../study_desk/vault/summaries.py).
 * The preview banner is a **virtual overlay** drawn by
   `ui.render_summary_banner` above the Markdown: green border, first 4 non-empty
   lines, `e` toggles full/collapsed, `Y` opens the summary in Obsidian. The source
@@ -256,7 +269,7 @@ The preview strips YAML frontmatter and shows a few lines of context around grep
   `_show_readonly` opens Obsidian instead, and `!` force-edits once. Imported
   syllabi and lecturedl transcripts are `chmod 444` at write time.
 
-## 6. Vault AI (`bin/vault-ai`)
+## 6. Vault AI (`study_desk/chat/`)
 
 **State:** `pane` (`0` history, `1` conversation, `2` context), `show_left`,
 `show_right`, `active_session_id`, `composer_text/composer_cursor/composing`,
@@ -288,8 +301,12 @@ The preview strips YAML frontmatter and shows a few lines of context around grep
 | `e` `A` `y` | export to `<Course>/AI/` / append reply to doc / copy reply |
 | `w` `t` `c` `m` `u` `Q` `E` `T` | web, thinking, course, model, unload, quizzes, theme |
 
-Narrow terminals: `_visible_panes` drops the context pane below 92 cols (below 68 when
-history is hidden); the composer always stays.
+In narrow terminals, `views.pane_bounds` drops the context pane below 92 columns
+(below 68 when history is hidden). The composer stays visible.
+
+`stream.py` starts one background turn with a snapshot of its session and context.
+The UI thread drains the queue, records the reply in the originating session, and
+restores blocking input when the turn ends.
 
 ## 7. Verification recipes
 
